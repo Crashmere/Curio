@@ -31,12 +31,22 @@ const viewLabels: Record<View, string> = { all: "全部素材", inbox: "未整�
 type Toast = { message: string; undo?: () => Promise<void> };
 type UploadTarget = { scope: Scope; displayScope?: Scope; tagIds: string[]; collectionIds: string[]; gameId: string; screenshot: boolean; expectedHash?: string };
 
+function readFlatCollections(): Set<string> {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem("curio:flat-collections") ?? "[]");
+    return new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []);
+  } catch { return new Set(); }
+}
+
 function App() {
   const [scope, setScope] = useState<Scope>("normal");
   const currentScope = useRef(scope);
   currentScope.current = scope;
   const [navigation, setNavigation] = useState(() => readNavigation(window.location.pathname, base));
   const { view, tagId, collectionId, gameId } = navigation;
+  const [flatCollections, setFlatCollections] = useState(readFlatCollections);
+  const groupedCollection = !!collectionId && !flatCollections.has(collectionId);
+  const [loadedGroupedCollection, setLoadedGroupedCollection] = useState(groupedCollection);
   const [query, setQuery] = useState("");
   const search = useDeferredValue(query);
   const [filters, setFilters] = useState<Filter>(emptyFilter);
@@ -121,10 +131,10 @@ function App() {
   const remoteSearch = assetView ? search : "";
   const hasMore = nextOffset !== null && nextOffset !== undefined && nextOffset < total;
   const canAutoLoadMore = assetView && contentReady && hasMore && !loading && !loadingMore && !loadMoreFailed && !error && !selectingAll && !busy && !modal && !viewer;
-  const entries = collectionEntries(assets, collectionId ? groups : [], groupPages);
+  const entries = collectionEntries(assets, collectionId && loadedGroupedCollection ? groups : [], groupPages);
   const galleryAssets = entries.flatMap(entry => entry.asset ? [entry.asset] : expandedGroups.has(entry.group.id) ? entry.items : []);
   const galleryIndices = new Map(galleryAssets.map((asset, index) => [asset.id, index]));
-  const selectedAssets = entries.flatMap(entry => entry.asset ? [entry.asset] : entry.items).filter(asset => selected.has(asset.id));
+  const selectedAssets = [...new Map([...assets, ...Object.values(groupPages).flatMap(page => page.items)].map(asset => [asset.id, asset])).values()].filter(asset => selected.has(asset.id));
   const selectionComplete = selectedAssets.length === selected.size;
   const selectedAreStarred = selectionComplete && selectedAssets.every(asset => asset.starred);
   const selectedSupportGames = selectionComplete && selectedAssets.every(supportsGameMedia);
@@ -359,7 +369,7 @@ function App() {
     window.addEventListener("curio-library-changed", changed);
     return () => window.removeEventListener("curio-library-changed", changed);
   }, []);
-  function assetPath(offset = 0, limit = 100, grouped = true) {
+  function assetPath(offset = 0, limit = 100, grouped = groupedCollection) {
     const params = new URLSearchParams({ scope, limit: String(limit), offset: String(offset), sort });
     if (search.trim()) params.set("q", search.trim());
     if (tagId) params.set("tag", tagId);
@@ -392,12 +402,17 @@ function App() {
   }
   async function loadPages(signal: AbortSignal) {
     const wanted = Math.max(100, assets.length);
+    // Group anchors can put selected ordinary media beyond the next flat page.
+    const required = new Set(contentReady && groupedCollection !== loadedGroupedCollection ? selectedUngroupedIds : []);
     let page = await api<AssetPage>(assetPath(0, Math.min(240, wanted)), undefined, undefined, signal);
     const items = [...page.items];
-    while (items.length < wanted && page.nextOffset !== null && page.nextOffset !== undefined) {
-      page = await api<AssetPage>(assetPath(page.nextOffset, Math.min(240, wanted - items.length)), undefined, undefined, signal);
+    for (const asset of items) required.delete(asset.id);
+    while ((items.length < wanted || required.size) && page.nextOffset !== null && page.nextOffset !== undefined) {
+      const limit = items.length < wanted ? Math.min(240, wanted - items.length) : 100;
+      page = await api<AssetPage>(assetPath(page.nextOffset, limit), undefined, undefined, signal);
       if (!page.items.length) break;
       items.push(...page.items);
+      for (const asset of page.items) required.delete(asset.id);
     }
     return { ...page, items };
   }
@@ -410,6 +425,7 @@ function App() {
     if (signal.aborted || token !== pageToken.current) return;
     setAssets(content.items); setTotal(content.total); setNextOffset(content.nextOffset);
     setGroups(groupList.items); setGroupPages(prepared);
+    setLoadedGroupedCollection(groupedCollection);
     const available = new Set([...content.items.map(asset => asset.id), ...groupList.items.flatMap(group => group.assetIds)]);
     setSelected(previous => new Set([...previous].filter(id => available.has(id))));
     lastSelected.current = -1;
@@ -447,6 +463,8 @@ function App() {
         setGames(gameList.items);
         setGroups(groupList.items);
         setGroupPages(prepared);
+        // Keep the previous layout until its replacement has matching pagination.
+        setLoadedGroupedCollection(groupedCollection);
         if (assetContent) {
           setAssets(assetContent.items); setTotal(assetContent.total); setNextOffset(assetContent.nextOffset);
           const available = new Set([...assetContent.items.map(asset => asset.id), ...groupList.items.flatMap(group => group.assetIds)]);
@@ -462,7 +480,7 @@ function App() {
     };
     void load();
     return () => { controller.abort(); selectionRequest.current?.abort(); galleryRequest.current?.abort(); loadMoreRequest.current?.abort(); };
-  }, [scope, view, tagId, collectionId, gameId, remoteSearch, filters, sort, jobFilter, refresh]);
+  }, [scope, view, tagId, collectionId, gameId, groupedCollection, remoteSearch, filters, sort, jobFilter, refresh]);
   const poll = useEffectEvent(async () => {
     if (polling.current || galleryRequest.current || collectionLayoutSaving.current || (view === "jobs" && loadingMore)) return;
     polling.current = true;
@@ -548,8 +566,8 @@ function App() {
   const loadMoreEvent = useEffectEvent(loadMore);
   useEffect(() => {
     const position = viewer ? galleryAssets.findIndex(item => item.id === viewer.id) : -1;
-    if (position >= 0 && !collectionId && position >= galleryAssets.length - 5 && !loadMoreFailed) void loadMoreEvent();
-  }, [viewer?.id, galleryAssets.length, nextOffset, loadMoreFailed]);
+    if (position >= 0 && !loadedGroupedCollection && position >= galleryAssets.length - 5 && !loadMoreFailed) void loadMoreEvent();
+  }, [viewer?.id, galleryAssets.length, nextOffset, loadMoreFailed, loadedGroupedCollection]);
   useEffect(() => {
     const target = loadMoreTarget.current;
     if (!canAutoLoadMore || !target) return;
@@ -559,6 +577,16 @@ function App() {
     observer.observe(target);
     return () => observer.disconnect();
   }, [canAutoLoadMore, nextOffset, contentKey]);
+  function toggleCollectionGroups() {
+    if (busy || loading || loadingMore || selectingAll || !contentReady) return;
+    const next = new Set(flatCollections);
+    if (next.has(collectionId)) next.delete(collectionId); else next.add(collectionId);
+    lastSelected.current = -1;
+    setGroupFormation(undefined);
+    setLoading(true);
+    setFlatCollections(next);
+    try { localStorage.setItem("curio:flat-collections", JSON.stringify([...next])); } catch { /* storage unavailable */ }
+  }
   function toggleGroup(group: MediaGroup) {
     lastSelected.current = -1;
     setExpandedGroups(previous => { const next = new Set(previous); if (next.has(group.id)) next.delete(group.id); else next.add(group.id); return next; });
@@ -868,6 +896,7 @@ function App() {
         {assetView && <><div className="library-toolbar">
           <div className="kind-tabs motion-tabs" ref={kindIndicator.ref} style={kindIndicator.style}>{(view === "screenshots" ? [["", "全部"], ["image", "图片"], ["video", "录像"]] : [["", "全部"], ["image", "图片"], ["animation", "动图"], ["video", "视频"]]).map(([kind, label]) => <button key={kind} className={filters.kind === kind ? "active" : ""} aria-pressed={filters.kind === kind} onClick={() => setFilters({ ...filters, kind })}>{label}</button>)}</div>
           <div className="toolbar-right">
+            {collectionId && <button className="collection-group-display" role="switch" aria-checked={groupedCollection} disabled={busy || loading || loadingMore || selectingAll || !contentReady} title={groupedCollection ? "关闭后平铺显示全部素材，保留已有分组" : "打开后恢复分组显示"} onClick={toggleCollectionGroups}><span className="collection-group-display-track" aria-hidden="true" />按分组显示</button>}
             {collectionId && activeEntity && <button className="button" disabled={busy || !contentReady} onClick={() => setModal({ type: "similarity", collection: activeEntity })}><Copy size={15} />查找相似项</button>}
             <label className="sort"><ArrowDownWideNarrow size={15} />
             <select value={sort} aria-label="排序" onChange={event => setSort(event.target.value)}>
@@ -883,9 +912,9 @@ function App() {
         </>}
         {error && contentReady && <div className="inline-error" role="alert">更新失败，仍显示上次内容：{error} <button className="button" onClick={changed}>重试</button></div>}
         {error && !contentReady ? <Empty icon={<CircleAlert size={30} />} title="暂时无法读取素材库" description={error}><button className="button" onClick={changed}><RotateCw size={15} />重试</button></Empty> : !contentReady && assetView ? <div className="skeleton-gallery" style={{ "--tile-width": `${density}px` } as CSSProperties}>{Array.from({ length: 12 }, (_, index) => <div key={index} style={{ aspectRatio: [0.85, 1.25, 1, 0.68][index % 4] }} />)}</div> : assetView ? assets.length ? <>
-          {collectionId && !groups.length && <p className="group-help"><Layers3 size={13} />选中多个素材，即可组成一组，也可以添加分组名称。</p>}
+          {collectionId && loadedGroupedCollection && !groups.length && <p className="group-help"><Layers3 size={13} />选中多个素材，即可组成一组，也可以添加分组名称。</p>}
           <div className="gallery-results" aria-busy={loading} inert={loading || !!error} style={{ "--tile-width": `${density}px` } as CSSProperties}>{gallery}</div>
-          {hasMore && <div className="load-more" ref={loadMoreTarget}><button className="button" onClick={() => void loadMore()} disabled={loading || !!error || loadingMore || selectingAll || busy}>{loadingMore && <RotateCw size={15} className="spin" />}{loadingMore ? "正在加载…" : loadMoreFailed ? "重试加载" : "加载更多"} {!collectionId && <span>{assets.length} / {total}</span>}</button></div>}
+          {hasMore && <div className="load-more" ref={loadMoreTarget}><button className="button" onClick={() => void loadMore()} disabled={loading || !!error || loadingMore || selectingAll || busy}>{loadingMore && <RotateCw size={15} className="spin" />}{loadingMore ? "正在加载…" : loadMoreFailed ? "重试加载" : "加载更多"} {!loadedGroupedCollection && <span>{assets.length} / {total}</span>}</button></div>}
         </> : <Empty icon={view === "trash" ? <Trash2 size={30} /> : search || activeFilters.length ? <Search size={30} /> : view === "screenshots" ? <Gamepad2 size={32} /> : view === "inbox" ? <Inbox size={30} /> : view === "starred" ? <Star size={30} /> : <Image size={32} strokeWidth={1.3} />} title={search || activeFilters.length ? "没有找到匹配的素材" : view === "trash" ? "回收站是空的" : view === "screenshots" ? "这里还没有游戏截图" : view === "inbox" ? "没有待整理的素材" : view === "starred" ? "还没有星标素材" : scope === "hidden" ? "隐藏模式暂无素材" : activeEntity ? "这里还没有素材" : "开始你的视觉收藏"} description={search || activeFilters.length ? "试试其他关键词，或减少筛选条件。" : view === "screenshots" ? "在这里上传图片或录像；Steam 文件名自动分组，其他来源进入未指定游戏。" : view === "trash" ? "移除的素材会先保留在这里，可以随时恢复。" : view === "starred" ? "给常用或喜欢的素材添加星标，方便再次找到。" : view === "inbox" ? "没有标签、收藏集且未归入游戏截图的素材会显示在这里，可通过整理功能归类。" : "图标、头像、壁纸、梗图、截图和录像，都可以收集到这里。"}>{!["trash", "starred"].includes(view) && !search && !activeFilters.length && <button className="button primary" onClick={() => setModal({ type: "upload" })}><Plus size={17} />收集素材</button>}</Empty> : view === "games" ? <GamesGrid games={games} query={search} open={game => navigate("screenshots", "", "", "push", game.id)} edit={game => setModal({ type: "game", game })} remove={game => setModal({ type: "remove-game", game })} create={() => setModal({ type: "game" })} /> : view === "collections" || view === "tags" ? entityIndex : <Jobs items={contentReady ? jobs : []} filter={jobFilter} changeFilter={setJobFilter} total={jobTotal} nextOffset={jobNextOffset} loading={loading} loadingMore={loadingMore} loadMore={() => void loadMoreJobs()} retry={retry} open={async id => { try { openViewer(await api<Asset>(scoped(`assets/${id}`, scope))); } catch (error) { notify(error instanceof Error ? error.message : String(error)); } }} />}
       </div>
     </main>
@@ -900,7 +929,7 @@ function App() {
           const groupIds = groups.filter(group => group.assetIds.every(id => selected.has(id))).map(group => group.id);
           setModal({ type: "memberships", kind: "collections", ids: [...selected], preserveCollectionGroups: collectionId && groupIds.length ? { collectionId, groupIds } : undefined });
         }}><Folder size={15} />收藏集</button>
-        {collectionId && <><button className="button group-create" title="将所选未分组素材组成一组，已分组素材会被忽略" disabled={busy || loading || selectedUngroupedIds.length < 2 || selected.size > 2000} onClick={() => setModal({ type: "group", ids: selectedUngroupedIds })}><Group size={15} />组成一组</button>{selectedInGroups && <button className="button" disabled={busy || loading} onClick={() => void editGroup(null, "remove")}><Ungroup size={15} />移出分组</button>}</>}
+        {collectionId && loadedGroupedCollection && <><button className="button group-create" title="将所选未分组素材组成一组，已分组素材会被忽略" disabled={busy || loading || selectedUngroupedIds.length < 2 || selected.size > 2000} onClick={() => setModal({ type: "group", ids: selectedUngroupedIds })}><Group size={15} />组成一组</button>{selectedInGroups && <button className="button" disabled={busy || loading} onClick={() => void editGroup(null, "remove")}><Ungroup size={15} />移出分组</button>}</>}
         {(collectionId || tagId) && <button className="button" title="仅移除当前关联，保留素材与其他标签、收藏集" disabled={busy} onClick={() => void patch([...selected], collectionId ? { removeCollectionIds: [collectionId] } : { removeTagIds: [tagId] }, collectionId ? "已移出当前收藏集" : "已移出当前标签")}><Unlink size={15} />{collectionId ? "移出当前收藏集" : "移出当前标签"}</button>}<button className="icon-button" title={selectedAreStarred ? "取消星标" : "添加星标"} aria-label={selectedAreStarred ? "取消星标" : "添加星标"} disabled={busy} onClick={() => void patch([...selected], { starred: !selectedAreStarred }, "星标已更新")}><Star size={17} /></button><button className="icon-button" title="单独隐藏" aria-label="单独隐藏" disabled={busy} onClick={() => void patch([...selected], { hidden: true }, "已标记隐藏")}><EyeOff size={17} /></button><button className="icon-button" title="取消单独隐藏" aria-label="取消单独隐藏" disabled={busy} onClick={() => void patch([...selected], { hidden: false }, "已取消单独隐藏；标签或收藏集的隐藏仍会生效")}><Eye size={17} /></button><button className="icon-button" title="打包下载" aria-label="打包下载" disabled={busy} onClick={downloadSelected}><Download size={17} /></button><button className="icon-button danger" title="移入回收站" aria-label="移入回收站" disabled={busy} onClick={() => void patch([...selected], { trash: true }, "已移入回收站")}><Trash2 size={17} /></button></> : <><button className="button" disabled={busy} onClick={() => void patch([...selected], { trash: false }, "素材已恢复")}><RotateCw size={15} />恢复</button><button className="button danger" disabled={busy} onClick={() => setModal({ type: "purge", ids: [...selected] })}><Trash2 size={15} />永久删除</button></>}</>}
     </div>}</MotionPresence>
     <MotionPresence key={`viewer:${scope}`} present={!!viewer}>{viewer && <Viewer asset={viewer} scope={scope} tags={tags} collections={collections} games={games} direction={viewerDirection} close={closeViewer} previous={viewerIndex > 0 ? () => { setViewerDirection(-1); setViewer(galleryAssets[viewerIndex - 1]); } : undefined} next={viewerIndex >= 0 && viewerIndex < galleryAssets.length - 1 ? () => { setViewerDirection(1); setViewer(galleryAssets[viewerIndex + 1]); } : undefined} changed={changed} notify={notify} tagDragKey={tagDragKey} tagBusy={tagBusy} changeTag={(id, tag, remove) => void changeTag(id, tag, remove)} />}</MotionPresence>
