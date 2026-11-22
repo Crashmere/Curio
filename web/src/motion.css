@@ -81,7 +81,7 @@
 .media-open img.is-loaded { opacity: 1; }
 .media-caption { transition: color var(--motion-fast) ease; }
 .select-media { scale: .8; pointer-events: none; transition: opacity var(--motion-fast) ease, scale var(--motion-standard) var(--motion-ease), background-color var(--motion-fast) ease; }
-.media-card:hover .select-media, .select-media.show, .select-media.checked { scale: 1; pointer-events: auto; }
+.media-card.is-hovered .select-media, .select-media.show, .select-media.checked { scale: 1; pointer-events: auto; }
 .select-media:active { scale: .9; }
 .select-media.checked > svg, .choice-chips > button.selected > svg, .media-star { animation: motion-check-in var(--motion-standard) var(--motion-ease); }
 .media-star { transform-origin: center; }
