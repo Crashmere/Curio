@@ -172,9 +172,10 @@ export function CollectionIndex({ items, scope, state, searching, busy, query, o
     setCue(previous => (previous?.kind === "collection" && previous.groupId === id) || (previous?.kind === "group" && previous.id === id) ? undefined : previous);
   }
   function drop(event: DragEvent<HTMLElement>, groupId: string, id?: string) {
-    event.preventDefault(); event.stopPropagation();
     const value = dragging.current;
-    if (!value || busy) { resetDrag(); return; }
+    if (!value) return;
+    event.preventDefault(); event.stopPropagation();
+    if (busy) { resetDrag(); return; }
     if (value.kind === "group") {
       commit(cue?.kind === "group" && cue.id === groupId ? moveCollectionGroup(state, value.id, { id: groupId, side: cue.side }) : undefined, "group", value.id);
     } else commit(moveCollection(state, value.id, groupId, id ? { id, side: cardSide(event) } : undefined), "collection", value.id);
@@ -210,7 +211,7 @@ export function CollectionIndex({ items, scope, state, searching, busy, query, o
               {section.items.map(entity => {
                 const cardCue = cue?.kind === "collection" && cue.id === entity.id && drag?.kind === "collection" && drag.id !== entity.id ? cue.side : undefined;
                 return <EntityCard key={entity.id} entity={entity} kind="collections" open={open} disabled={busy} data-collection-id={entity.id} className={`collection-index-card ${drag?.kind === "collection" && drag.id === entity.id ? "dragging" : ""} ${cardCue ? `drop-${cardCue}` : ""}`} draggable={!busy}
-                  onDragStart={event => startCollectionDrag(event, entity.id, section.id)} onDragOver={event => { event.stopPropagation(); over(event, section.id, entity.id); }} onDrop={event => drop(event, section.id, entity.id)}
+                  onDragStart={event => startCollectionDrag(event, entity.id, section.id)} onDragOver={event => { if (dragging.current) event.stopPropagation(); over(event, section.id, entity.id); }} onDrop={event => drop(event, section.id, entity.id)}
                   actions={<button className="icon-button collection-menu-toggle" aria-label={`收藏集操作：${entity.name}`} title="收藏集操作" aria-haspopup="menu" aria-expanded={menu?.kind === "collection" && menu.id === entity.id} disabled={busy} onClick={event => showMenu(event, "collection", entity.id)}><MoreHorizontal size={18} /></button>} />;
               })}
               {!section.id ? <button className="collection-index-add" disabled={busy} onClick={() => create()}><span><Plus size={28} strokeWidth={1.2} /></span><strong>新建收藏集</strong></button> : !section.items.length ? <p className="collection-group-empty">拖动收藏集到这里，或通过收藏集菜单移入</p> : null}

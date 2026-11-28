@@ -330,8 +330,12 @@ function App() {
     let internalDrag = false;
     const resetDrag = () => { depth = 0; setDragging(false); };
     // Browsers can expose page images as files during a native drag.
-    const start = () => { internalDrag = true; resetDrag(); };
     const end = () => { internalDrag = false; resetDrag(); };
+    const start = (event: DragEvent) => {
+      internalDrag = true; resetDrag();
+      // Canceled dragstarts never emit dragend; inspect cancellation after target handlers.
+      queueMicrotask(() => { if (event.defaultPrevented) end(); });
+    };
     const enter = (event: DragEvent) => { if (!internalDrag && event.dataTransfer?.types.includes("Files")) { event.preventDefault(); depth++; setDragging(true); } };
     const over = (event: DragEvent) => { if (event.dataTransfer?.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = internalDrag ? "none" : "copy"; } };
     const leave = (event: DragEvent) => { if (event.dataTransfer?.types.includes("Files")) { depth = Math.max(0, depth - 1); if (!depth) setDragging(false); } };
