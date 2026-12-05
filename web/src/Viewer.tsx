@@ -130,8 +130,10 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
         if (!event.repeat || key === "," || key === ".") stage.current?.querySelector<HTMLButtonElement>(shortcut)?.click();
         return;
       }
-      if (video && (key === "j" || key === "l")) {
-        event.preventDefault(); video.currentTime = Math.max(0, Math.min(video.duration || 0, video.currentTime + (key === "j" ? -1 : 1) * PLAYER_SKIP_SECONDS)); return;
+      const seekBackward = key === "j" || (playing && key === "arrowleft");
+      const seekForward = key === "l" || (playing && key === "arrowright");
+      if (video && (seekBackward || seekForward)) {
+        event.preventDefault(); video.currentTime = Math.max(0, Math.min(video.duration || 0, video.currentTime + (seekBackward ? -1 : 1) * PLAYER_SKIP_SECONDS)); return;
       }
     }
     if (coverPicker || (playerSlider && (event.key === "ArrowLeft" || event.key === "ArrowRight"))) return;
