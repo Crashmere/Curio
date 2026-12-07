@@ -107,7 +107,6 @@
 .viewer-canvas[data-direction="previous"] { --motion-viewer-x: -18px; }
 .viewer-canvas[data-direction="next"] { --motion-viewer-x: 18px; }
 .viewer-canvas > .media-stage { animation: motion-media-in var(--motion-standard) var(--motion-ease); }
-.viewer-canvas > .media-stage.image-stage.is-dragging,
 .viewer-canvas > .media-stage:has(.curio-player:fullscreen),
 .viewer:has(.curio-player:fullscreen) { animation: none; }
 .viewer-heading { transition: opacity var(--motion-fast) ease, translate var(--motion-standard) var(--motion-ease); }
