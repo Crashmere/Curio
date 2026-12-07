@@ -1,13 +1,15 @@
-import { CSSProperties, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { CSSProperties, type RefObject, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Maximize, Minus, Pause, Play, Plus, RotateCw } from "lucide-react";
 import { Asset } from "./api";
 import { useIsPresent } from "./motion";
+import { isInteractiveWheelTarget, isTrackpadWheelEvent, TrackpadSwipe, type TrackpadWheelBurst, WHEEL_BURST_RESET_MS } from "./trackpad-swipe";
 
 type Point = { x: number; y: number };
 type Transform = Point & { scale: number | null };
+type SafariGestureEvent = Event & { scale: number; clientX: number; clientY: number };
 const clamp = (value: number, limit: number) => Math.max(-limit, Math.min(limit, value));
 
-export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, next, close, toggleChrome }: { asset: Asset; sourceOverride?: string; pixels?: ImageData; bitmap?: ImageBitmap; previous?: () => void; next?: () => void; close?: () => void; toggleChrome?: () => void }) {
+export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, next, close, toggleChrome, wheelSession, gesturesDisabled = false }: { asset: Asset; sourceOverride?: string; pixels?: ImageData; bitmap?: ImageBitmap; previous?: () => void; next?: () => void; close?: () => void; toggleChrome?: () => void; wheelSession?: RefObject<TrackpadWheelBurst | null>; gesturesDisabled?: boolean }) {
   const isPresent = useIsPresent();
   const presence = useRef(isPresent);
   presence.current = isPresent;
@@ -19,6 +21,10 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
   const tapTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const lastTap = useRef<{ time: number; point: Point } | null>(null);
   const pointers = useRef(new Map<number, Point>());
+  const localWheel = useRef<TrackpadWheelBurst | null>(null);
+  const wheelBurst = wheelSession ?? localWheel;
+  const safariGesture = useRef<{ scale: number } | null>(null);
+  const safariUntil = useRef(0);
   const current = useRef<Transform>({ scale: null, x: 0, y: 0 });
   const [view, setView] = useState(current.current);
   const [size, setSize] = useState({ width: asset.width, height: asset.height });
@@ -68,6 +74,13 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
     const rect = viewport.current!.getBoundingClientRect();
     return { x: clientX - rect.left - rect.width / 2, y: clientY - rect.top - rect.height / 2 };
   }
+  function gesturePoint(clientX: number, clientY: number): Point {
+    const rect = viewport.current!.getBoundingClientRect();
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY) || clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) {
+      return { x: 0, y: 0 };
+    }
+    return { x: clientX - rect.left - rect.width / 2, y: clientY - rect.top - rect.height / 2 };
+  }
   function zoomTo(value: number, anchor: Point = { x: 0, y: 0 }, destination = anchor) {
     if (!isPresent || !ready) return;
     const before = bounded(current.current);
@@ -96,13 +109,17 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
   }, [pixels, bitmap, frozen]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; clearTimeout(tapTimer.current); }; }, []);
   useEffect(() => {
+    if (isPresent && !gesturesDisabled) return;
+    safariGesture.current = null;
+    safariUntil.current = 0;
+    if (!wheelSession) localWheel.current = null;
     if (isPresent) return;
     clearTimeout(tapTimer.current);
     lastTap.current = null;
     origin.current = null;
     pointers.current.clear();
     setDragging(false);
-  }, [isPresent]);
+  }, [isPresent, gesturesDisabled, wheelSession]);
   function reloadPreview() {
     if (!isPresent) return;
     setRetryStamp(value => value + 1);
@@ -125,15 +142,71 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
   }, [animation, animating]);
 
   const wheel = useEffectEvent((event: WheelEvent) => {
-    if (!isPresent || !ready) return;
+    if (!isPresent || gesturesDisabled || event.altKey || event.metaKey || isInteractiveWheelTarget(event.target)) return;
     event.preventDefault();
-    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? area.height : 1);
-    zoomTo((bounded(current.current).scale ?? fit) * Math.exp(-delta * 0.002), point(event.clientX, event.clientY));
+    const now = performance.now();
+    // Safari may emit synthetic Ctrl-wheel events alongside its native gesture sequence.
+    if (safariGesture.current || (event.ctrlKey && now < safariUntil.current)) return;
+    if (!event.deltaX && !event.deltaY) return;
+    const before = ready ? bounded(current.current) : null;
+    const currentScale = before ? (before.scale ?? fit) : fit;
+    const currentlyZoomed = !!before && currentScale > fit + 0.001;
+    let burst = wheelBurst.current;
+    if (!burst || now - burst.time > WHEEL_BURST_RESET_MS || burst.pinch !== event.ctrlKey || (burst.action === "pan" && !currentlyZoomed)) {
+      burst = {
+        time: now,
+        pinch: event.ctrlKey,
+        trackpad: isTrackpadWheelEvent(event),
+        action: currentlyZoomed ? "pan" : "navigate",
+        swipe: new TrackpadSwipe(),
+      };
+      wheelBurst.current = burst;
+    }
+    burst.time = now;
+    if (event.ctrlKey || !burst.trackpad) {
+      if (!before) return;
+      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? area.height : 1);
+      zoomTo(currentScale * Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.002)), point(event.clientX, event.clientY));
+      return;
+    }
+    if (currentlyZoomed) burst.action = "pan";
+    if (burst.action === "pan") {
+      if (!before) return;
+      apply({ ...before, x: before.x - event.deltaX, y: before.y - event.deltaY });
+      return;
+    }
+    const direction = burst.swipe.consume(event.deltaX, event.deltaY);
+    if (direction === 1) next?.();
+    else if (direction === -1) previous?.();
+  });
+  const gesture = useEffectEvent((event: Event) => {
+    if (!isPresent || gesturesDisabled) return;
+    if (!safariGesture.current && isInteractiveWheelTarget(event.target)) return;
+    event.preventDefault();
+    safariUntil.current = performance.now() + WHEEL_BURST_RESET_MS;
+    wheelBurst.current = null;
+    if (event.type === "gestureend") { safariGesture.current = null; return; }
+    if (!ready) return;
+    const gestureEvent = event as SafariGestureEvent;
+    if (event.type === "gesturestart") {
+      safariGesture.current = { scale: bounded(current.current).scale ?? fit };
+    } else if (safariGesture.current && Number.isFinite(gestureEvent.scale) && gestureEvent.scale > 0) {
+      zoomTo(safariGesture.current.scale * gestureEvent.scale, gesturePoint(gestureEvent.clientX, gestureEvent.clientY));
+    }
   });
   useEffect(() => {
     const element = stage.current!;
+    // Non-passive listeners suppress browser page zoom, background scrolling and history swipes.
     element.addEventListener("wheel", wheel, { passive: false });
-    return () => element.removeEventListener("wheel", wheel);
+    for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
+      element.addEventListener(type, gesture, { passive: false });
+    }
+    return () => {
+      element.removeEventListener("wheel", wheel);
+      for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
+        element.removeEventListener(type, gesture);
+      }
+    };
   }, []);
   useEffect(() => {
     if (!isPresent || !needsOriginal || !canLoadOriginal || asset.size > 32 * 1024 * 1024 || size.width * size.height > 40_000_000) return;
