@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Copy, Download, Ellipsis, EyeOff, Film, Gamepad2, Info, Pencil, RotateCw, ScanEye, Star, Trash2, X } from "lucide-react";
 import { api, Asset, bytes, captureLabel, duration, Entity, Game, gameLabel, Patch, Scope, scoped, supportsGameMedia } from "./api";
 import { ScreenshotEditor } from "./Games";
@@ -13,7 +13,7 @@ import { canDecodeTank, TankDecoder } from "./TankDecoder";
 import { canPrefetchMedia, useCompactViewer, useViewerControls } from "./viewer-interactions";
 import { ContainerCoverMenu } from "./ContainerCoverMenu";
 import { MotionPresence, useIsPresent } from "./motion";
-import { isInteractiveWheelTarget, TrackpadSwipe, type TrackpadWheelBurst, WHEEL_BURST_RESET_MS } from "./trackpad-swipe";
+import { createTrackpadSwipe, isInteractiveWheelTarget, type TrackpadSwipe } from "./trackpad-swipe";
 
 type Props = { asset: Asset; scope: Scope; tags: Entity[]; collections: Entity[]; games: Game[]; close: () => void; previous?: () => void; next?: () => void; direction?: -1 | 0 | 1; changed: () => void; notify: (text: string) => void; tagDragKey: string; tagBusy: boolean; changeTag: (assetId: string, tag: Entity, remove: boolean) => void };
 const originalCopyBytes = 32 * 1024 * 1024;
@@ -198,29 +198,33 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
     finally { setSavingCover(false); }
   }
   const image = asset.kind !== "video";
-  const wheelSession = useRef<TrackpadWheelBurst | null>(null);
+  const trackpadSwipe = useRef<TrackpadSwipe | null>(null);
   const stageGesturesDisabled = !isPresent || edit || tank || screenshotEdit || coverPicker || more || diagnostics || containerCoverMenu || savingCover;
-  useEffect(() => { if (stageGesturesDisabled) wheelSession.current = null; }, [stageGesturesDisabled]);
-  const stageWheel = useEffectEvent((event: WheelEvent) => {
-    if (image || stageGesturesDisabled || event.altKey || event.metaKey || event.ctrlKey || event.deltaMode !== 0 || isInteractiveWheelTarget(event.target)) return;
-    if (Math.abs(event.deltaX) <= Math.abs(event.deltaY) * 1.3) return;
-    event.preventDefault();
-    const now = performance.now();
-    let burst = wheelSession.current;
-    if (!burst || now - burst.time > WHEEL_BURST_RESET_MS || burst.pinch || burst.action !== "navigate") {
-      burst = { time: now, pinch: false, trackpad: true, action: "navigate", swipe: new TrackpadSwipe() };
-      wheelSession.current = burst;
-    }
-    burst.time = now;
-    const direction = burst.swipe.consume(event.deltaX, event.deltaY);
+  useLayoutEffect(() => { trackpadSwipe.current?.cancel(); }, [asset.id, stageGesturesDisabled]);
+  const navigateSwipe = useEffectEvent((direction: -1 | 1) => {
+    if (stageGesturesDisabled) return;
     if (direction === 1) next?.();
-    else if (direction === -1) previous?.();
+    else previous?.();
+  });
+  const stageWheel = useEffectEvent((event: WheelEvent) => {
+    if (image) return;
+    if (stageGesturesDisabled || event.altKey || event.metaKey || event.ctrlKey || event.deltaMode !== 0 || isInteractiveWheelTarget(event.target)) {
+      trackpadSwipe.current?.cancel();
+      return;
+    }
+    trackpadSwipe.current?.consume(event, stage.current?.clientWidth ?? 0);
   });
   useEffect(() => {
     const element = stage.current;
     if (!element) return;
+    const swipe = createTrackpadSwipe(navigateSwipe);
+    trackpadSwipe.current = swipe;
     element.addEventListener("wheel", stageWheel, { passive: false });
-    return () => element.removeEventListener("wheel", stageWheel);
+    return () => {
+      element.removeEventListener("wheel", stageWheel);
+      swipe.disconnect();
+      trackpadSwipe.current = null;
+    };
   }, []);
   return <div className={`viewer ${compact ? "compact-viewer" : ""} ${coverPicker ? "with-cover-picker" : ""} ${controls.hidden ? "is-immersive" : ""}`} role="dialog" aria-modal="true" aria-label={asset.title || asset.name}
     onPointerMove={event => { if (!compact && asset.kind === "video" && event.pointerType !== "touch") controls.reveal(); }}>
@@ -248,7 +252,7 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
     </section>}
     <div className={`viewer-body ${details ? "with-details" : ""}`}>
       <div className="viewer-canvas" ref={stage} data-direction={direction < 0 ? "previous" : direction > 0 ? "next" : undefined}>
-        {image ? <ImageViewer key={asset.id} asset={asset} previous={previous} next={next} close={close} toggleChrome={controls.toggle} wheelSession={wheelSession} gesturesDisabled={stageGesturesDisabled} /> : <div className="media-stage dark" key={asset.id}><VideoPlayer key={asset.id} asset={asset} locked={savingCover || edit || screenshotEdit} chromeHidden={controls.hidden} onActivity={controls.reveal} onToggleChrome={controls.toggle} onPrevious={() => previous?.()} onNext={() => next?.()} onClose={close} onPlaybackChange={setPlaying} onWaiting={setWaiting} onControlsHoverChange={setHovered} diagnosticsOpen={diagnostics} onCloseDiagnostics={() => setDiagnostics(false)} framePicker={coverPicker ? { initialTime: coverInitialTime, onChange: setFrame } : undefined} />{coverPicker && frame.ready && frame.duration > 0 && <ExactCoverPreview asset={asset} time={frame.time} strip={stripState.strip} />}</div>}
+        {image ? <ImageViewer key={asset.id} asset={asset} previous={previous} next={next} close={close} toggleChrome={controls.toggle} trackpadSwipe={trackpadSwipe} gesturesDisabled={stageGesturesDisabled} /> : <div className="media-stage dark" key={asset.id}><VideoPlayer key={asset.id} asset={asset} locked={savingCover || edit || screenshotEdit} chromeHidden={controls.hidden} onActivity={controls.reveal} onToggleChrome={controls.toggle} onPrevious={() => previous?.()} onNext={() => next?.()} onClose={close} onPlaybackChange={setPlaying} onWaiting={setWaiting} onControlsHoverChange={setHovered} diagnosticsOpen={diagnostics} onCloseDiagnostics={() => setDiagnostics(false)} framePicker={coverPicker ? { initialTime: coverInitialTime, onChange: setFrame } : undefined} />{coverPicker && frame.ready && frame.duration > 0 && <ExactCoverPreview asset={asset} time={frame.time} strip={stripState.strip} />}</div>}
         {!coverPicker && previous && <button className="viewer-step previous" aria-label="上一项" onClick={previous}><ChevronLeft size={23} /></button>}{!coverPicker && next && <button className="viewer-step next" aria-label="下一项" onClick={next}><ChevronRight size={23} /></button>}
       </div>
       <MotionPresence key={`${asset.id}:details-backdrop`} present={details && compact && isPresent} variant="shade">{details && compact && <button className="viewer-details-backdrop" aria-label="收起素材信息" onClick={() => setDetails(false)} />}</MotionPresence>

@@ -2,14 +2,14 @@ import { CSSProperties, type RefObject, useEffect, useEffectEvent, useLayoutEffe
 import { Maximize, Minus, Pause, Play, Plus, RotateCw } from "lucide-react";
 import { Asset } from "./api";
 import { useIsPresent } from "./motion";
-import { isInteractiveWheelTarget, isTrackpadWheelEvent, TrackpadSwipe, type TrackpadWheelBurst, WHEEL_BURST_RESET_MS } from "./trackpad-swipe";
+import { isInteractiveWheelTarget, isTrackpadWheelEvent, type TrackpadSwipe, WHEEL_BURST_RESET_MS } from "./trackpad-swipe";
 
 type Point = { x: number; y: number };
 type Transform = Point & { scale: number | null };
 type SafariGestureEvent = Event & { scale: number; clientX: number; clientY: number };
 const clamp = (value: number, limit: number) => Math.max(-limit, Math.min(limit, value));
 
-export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, next, close, toggleChrome, wheelSession, gesturesDisabled = false }: { asset: Asset; sourceOverride?: string; pixels?: ImageData; bitmap?: ImageBitmap; previous?: () => void; next?: () => void; close?: () => void; toggleChrome?: () => void; wheelSession?: RefObject<TrackpadWheelBurst | null>; gesturesDisabled?: boolean }) {
+export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, next, close, toggleChrome, trackpadSwipe, gesturesDisabled = false }: { asset: Asset; sourceOverride?: string; pixels?: ImageData; bitmap?: ImageBitmap; previous?: () => void; next?: () => void; close?: () => void; toggleChrome?: () => void; trackpadSwipe?: RefObject<TrackpadSwipe | null>; gesturesDisabled?: boolean }) {
   const isPresent = useIsPresent();
   const presence = useRef(isPresent);
   presence.current = isPresent;
@@ -21,8 +21,7 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
   const tapTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const lastTap = useRef<{ time: number; point: Point } | null>(null);
   const pointers = useRef(new Map<number, Point>());
-  const localWheel = useRef<TrackpadWheelBurst | null>(null);
-  const wheelBurst = wheelSession ?? localWheel;
+  const wheelBurst = useRef<{ time: number; pinch: boolean; trackpad: boolean } | null>(null);
   const safariGesture = useRef<{ scale: number } | null>(null);
   const safariUntil = useRef(0);
   const current = useRef<Transform>({ scale: null, x: 0, y: 0 });
@@ -83,6 +82,7 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
   }
   function zoomTo(value: number, anchor: Point = { x: 0, y: 0 }, destination = anchor) {
     if (!isPresent || !ready) return;
+    trackpadSwipe?.current?.cancel();
     const before = bounded(current.current);
     const oldScale = before.scale ?? fit;
     const nextScale = Math.min(maximum, Math.max(minimum, value));
@@ -112,14 +112,14 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
     if (isPresent && !gesturesDisabled) return;
     safariGesture.current = null;
     safariUntil.current = 0;
-    if (!wheelSession) localWheel.current = null;
+    wheelBurst.current = null;
     if (isPresent) return;
     clearTimeout(tapTimer.current);
     lastTap.current = null;
     origin.current = null;
     pointers.current.clear();
     setDragging(false);
-  }, [isPresent, gesturesDisabled, wheelSession]);
+  }, [isPresent, gesturesDisabled]);
   function reloadPreview() {
     if (!isPresent) return;
     setRetryStamp(value => value + 1);
@@ -142,42 +142,41 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
   }, [animation, animating]);
 
   const wheel = useEffectEvent((event: WheelEvent) => {
-    if (!isPresent || gesturesDisabled || event.altKey || event.metaKey || isInteractiveWheelTarget(event.target)) return;
+    const swipe = trackpadSwipe?.current;
+    if (!isPresent || gesturesDisabled || event.altKey || event.metaKey || isInteractiveWheelTarget(event.target)) {
+      swipe?.cancel();
+      return;
+    }
     event.preventDefault();
     const now = performance.now();
     // Safari may emit synthetic Ctrl-wheel events alongside its native gesture sequence.
     if (safariGesture.current || (event.ctrlKey && now < safariUntil.current)) return;
-    if (!event.deltaX && !event.deltaY) return;
     const before = ready ? bounded(current.current) : null;
     const currentScale = before ? (before.scale ?? fit) : fit;
     const currentlyZoomed = !!before && currentScale > fit + 0.001;
     let burst = wheelBurst.current;
-    if (!burst || now - burst.time > WHEEL_BURST_RESET_MS || burst.pinch !== event.ctrlKey || (burst.action === "pan" && !currentlyZoomed)) {
+    if (!burst || now - burst.time > WHEEL_BURST_RESET_MS || burst.pinch !== event.ctrlKey) {
       burst = {
         time: now,
         pinch: event.ctrlKey,
         trackpad: isTrackpadWheelEvent(event),
-        action: currentlyZoomed ? "pan" : "navigate",
-        swipe: new TrackpadSwipe(),
       };
       wheelBurst.current = burst;
     }
     burst.time = now;
-    if (event.ctrlKey || !burst.trackpad) {
-      if (!before) return;
+    if (event.ctrlKey || event.deltaMode !== 0 || !burst.trackpad) {
+      swipe?.cancel();
+      if (!before || !event.deltaY) return;
       const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? area.height : 1);
       zoomTo(currentScale * Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.002)), point(event.clientX, event.clientY));
       return;
     }
-    if (currentlyZoomed) burst.action = "pan";
-    if (burst.action === "pan") {
-      if (!before) return;
+    if (before && currentlyZoomed) {
+      swipe?.cancel();
       apply({ ...before, x: before.x - event.deltaX, y: before.y - event.deltaY });
       return;
     }
-    const direction = burst.swipe.consume(event.deltaX, event.deltaY);
-    if (direction === 1) next?.();
-    else if (direction === -1) previous?.();
+    swipe?.consume(event, stage.current?.clientWidth ?? 0);
   });
   const gesture = useEffectEvent((event: Event) => {
     if (!isPresent || gesturesDisabled) return;
@@ -185,6 +184,7 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
     event.preventDefault();
     safariUntil.current = performance.now() + WHEEL_BURST_RESET_MS;
     wheelBurst.current = null;
+    trackpadSwipe?.current?.cancel();
     if (event.type === "gestureend") { safariGesture.current = null; return; }
     if (!ready) return;
     const gestureEvent = event as SafariGestureEvent;

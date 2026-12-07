@@ -1,83 +1,112 @@
+import WheelGestures from "wheel-gestures";
+
 type Direction = -1 | 1;
-type Impulse = { x: number; y: number; magnitude: number; direction: Direction };
+type Sample = { dx: number; time: number };
 
 export const WHEEL_BURST_RESET_MS = 220;
 
-const interactiveWheelSelector = "button, input, textarea, select, [contenteditable], [role='slider'], .player-controls, .player-diagnostics";
-
 export function isInteractiveWheelTarget(target: EventTarget | null): boolean {
-  return target instanceof Element && !!target.closest(interactiveWheelSelector);
+  return target instanceof Element && !!target.closest(
+    "button, input, textarea, select, [contenteditable], [role='slider'], .player-controls, .player-diagnostics",
+  );
 }
 
-// WheelEvent has no device identity: pixel mode with horizontal deltas or small/fractional vertical steps identifies a trackpad burst.
+// WheelEvent has no device identity. Preserve coarse/line mouse-wheel zoom.
 export function isTrackpadWheelEvent(event: WheelEvent): boolean {
   return event.deltaMode === 0 && (event.deltaX !== 0 || Math.abs(event.deltaY) < 50 || !Number.isInteger(event.deltaY));
 }
 
-export type TrackpadWheelBurst = {
-  time: number;
-  pinch: boolean;
-  trackpad: boolean;
-  action: "pan" | "navigate";
-  swipe: TrackpadSwipe;
-};
+// Port of Folio's paginated wheel controller and sheet-release thresholds, limited to horizontal navigation.
+export function createTrackpadSwipe(onNavigate: (direction: Direction) => void) {
+  const gestures = WheelGestures({ preventWheelAction: false, reverseSign: false });
+  const gain = 1.1;
+  let axis: "x" | "y" | null = null;
+  let settled = false;
+  let travel = 0;
+  let width = 0;
+  let release: ReturnType<typeof setTimeout> | undefined;
+  const samples: Sample[] = [];
 
-export class TrackpadSwipe {
-  private x = 0;
-  private y = 0;
-  private locked = false;
-  private direction: Direction = 1;
-  private peak = 0;
-  private previous = 0;
-  private slowed = false;
-  private tailMinimum = Infinity;
-  private impulse: Impulse | null = null;
+  function cancel() {
+    clearTimeout(release);
+    settled = true;
+    travel = 0;
+    samples.length = 0;
+  }
 
-  consume(deltaX: number, deltaY: number): Direction | 0 {
-    const magnitude = Math.abs(deltaX);
-    if (magnitude <= Math.abs(deltaY) * 1.3) {
-      this.impulse = null;
-      if (!this.locked) this.x = this.y = 0;
-      return 0;
+  function finish(velocity = 0) {
+    const direction = Math.sign(travel);
+    const distance = Math.abs(travel);
+    const speed = velocity * gain * direction;
+    const threshold = Math.min(width * 0.25, 280);
+    cancel();
+    if (direction && speed >= -0.35 && (
+      distance >= threshold ||
+      (distance >= 16 && distance + speed * 220 >= threshold) ||
+      (distance >= 10 && speed >= 0.35)
+    )) onNavigate(direction > 0 ? 1 : -1);
+  }
+
+  const unsubscribe = gestures.on("wheel", state => {
+    if (state.isEnding) return;
+    if (state.isStart && (axis !== "x" || settled)) {
+      axis = null;
+      settled = false;
     }
-    const direction: Direction = deltaX > 0 ? 1 : -1;
-    if (this.locked) {
-      this.slowed ||= magnitude <= this.peak * 0.4;
-      if (this.slowed) this.tailMinimum = Math.min(this.tailMinimum, magnitude);
-      const previous = this.previous;
-      this.previous = magnitude;
-      this.peak = Math.max(this.peak, magnitude);
-      if (this.impulse) {
-        const impulse = this.impulse;
-        this.impulse = null;
-        // Require a second strong sample so one irregular momentum delta cannot unlock.
-        if (direction !== impulse.direction || magnitude < impulse.magnitude * 0.85) return 0;
-        this.locked = false;
-        this.slowed = false;
-        this.tailMinimum = Infinity;
-        this.x = impulse.x;
-        this.y = impulse.y;
-        this.peak = Math.max(impulse.magnitude, magnitude);
-      } else {
-        const renewed = this.slowed && magnitude > previous && magnitude - this.tailMinimum >= 4;
-        if (magnitude >= 8 && (direction !== this.direction || renewed)) {
-          this.impulse = { x: deltaX, y: Math.abs(deltaY), magnitude, direction };
-        }
-        return 0;
+    if (settled) return;
+
+    const now = performance.now();
+    if (state.isMomentum) {
+      if (axis !== "x") return;
+      const active = samples.filter(sample => now - sample.time <= 85);
+      const latest = active.at(-1);
+      const velocity = latest && now - latest.time <= 70
+        ? active.reduce((sum, sample) => sum + sample.dx, 0) / Math.max(16, latest.time - active[0].time)
+        : 0;
+      finish(velocity);
+      return;
+    }
+
+    const [dx, dy] = state.axisDelta;
+    const [mx, my] = state.axisMovement;
+    let delta = dx;
+    if (!axis) {
+      if (
+        (Math.abs(mx) >= 3 && Math.abs(mx) >= Math.abs(my) * 1.1) ||
+        (Math.abs(dx) >= 3 && Math.abs(dx) >= Math.abs(dy) * 1.1)
+      ) {
+        axis = "x";
+        delta = Math.abs(mx) >= Math.abs(dx) && Math.abs(mx) <= 80 ? mx : dx;
+      } else if (Math.abs(my) >= 12 && Math.abs(my) > Math.abs(mx) * 1.2) {
+        axis = "y";
       }
     }
-    if (this.x * deltaX < 0) this.x = this.y = 0;
-    this.previous = magnitude;
-    this.peak = Math.max(this.peak, magnitude);
-    this.x += deltaX;
-    this.y += Math.abs(deltaY);
-    if (Math.abs(this.x) < 80 || Math.abs(this.x) <= this.y * 1.3) return 0;
-    this.direction = this.x > 0 ? 1 : -1;
-    // WheelEvent exposes no finger-release phase; latch the stroke through its inertial tail.
-    this.locked = true;
-    this.slowed = false;
-    this.tailMinimum = Infinity;
-    this.x = this.y = 0;
-    return this.direction;
-  }
+    if (axis !== "x") return;
+
+    travel = Math.max(-width, Math.min(width, travel + delta * gain));
+    if (delta !== 0) samples.push({ dx: delta, time: now });
+    while (samples.length && now - samples[0].time > 85) samples.shift();
+
+    clearTimeout(release);
+    // A slow release may end without emitting any momentum events.
+    release = setTimeout(finish, 165);
+  });
+
+  return {
+    consume(event: WheelEvent, viewportWidth: number) {
+      if (!viewportWidth || event.deltaMode !== 0) return;
+      width = viewportWidth;
+      gestures.feedWheel(event);
+      if (event.cancelable && (axis === "x" || Math.abs(event.deltaX) > Math.abs(event.deltaY))) {
+        event.preventDefault();
+      }
+    },
+    cancel,
+    disconnect() {
+      cancel();
+      unsubscribe();
+    },
+  };
 }
+
+export type TrackpadSwipe = ReturnType<typeof createTrackpadSwipe>;
