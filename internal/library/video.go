@@ -125,7 +125,15 @@ func (l *Library) video(parent context.Context, a *Asset, input, work string) er
 		if gpu {
 			scale = "format=nv12,hwupload," + strings.Replace(scale, "scale=", "scale_cuda=", 1) + ":format=yuv420p,hwdownload,format=yuv420p"
 		}
-		args = append(args, "-vf", scale, "-frames:v", "1", "-map_metadata", "-1", "-threads", "2", "-y", filepath.Join(work, "thumbnail.png"))
+		ext := "jpg"
+		if a.HasAlpha {
+			ext = "png"
+		}
+		args = append(args, "-vf", scale, "-frames:v", "1", "-map_metadata", "-1")
+		if ext == "jpg" {
+			args = append(args, "-q:v", "3")
+		}
+		args = append(args, "-threads", "2", "-y", filepath.Join(work, "thumbnail."+ext))
 		displayEngine := engine
 		if !gpu && lastErr != nil {
 			displayEngine = "CPU · NVIDIA 处理失败，兼容回退"
@@ -137,7 +145,7 @@ func (l *Library) video(parent context.Context, a *Asset, input, work string) er
 		}
 		releaseCPU()
 		if lastErr == nil {
-			a.thumbnailExt = "png"
+			a.thumbnailExt = ext
 			return nil
 		}
 	}

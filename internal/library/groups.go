@@ -17,6 +17,7 @@ type mediaGroup struct {
 	AssetIDs     []string `json:"assetIds"`
 	CoverAssetID string   `json:"coverAssetId"`
 	CoverURL     string   `json:"coverUrl"`
+	PreviewURLs  []string `json:"previewUrls,omitempty"`
 }
 
 type collectionGroupSelection struct {
@@ -182,7 +183,7 @@ func (l *Library) listGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	q.Set("collection", collectionID)
-	where, args, err := assetFilter(q)
+	from, where, args, err := assetFilter(q, "group_members")
 	if err != nil {
 		fail(w, 400, err)
 		return
@@ -192,8 +193,9 @@ func (l *Library) listGroups(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err)
 		return
 	}
-	args = append([]any{collectionID}, args...)
-	rows, err := l.DB.Query("SELECT g.group_id,cg.name,a.id,a.name,COALESCE(s.value,'') FROM assets a JOIN collection_group_assets g ON g.asset_id=a.id AND g.collection_id=? JOIN collection_groups cg ON cg.id=g.group_id LEFT JOIN catalog_settings s ON s.key='group_cover:'||cg.id"+where+" ORDER BY "+order, args...)
+	rows, err := l.readDB().Query("SELECT g.group_id,cg.name,a.id,a.name,a.thumbnail_ext,COALESCE(s.value,''),COALESCE(ac.revision,'')"+from+
+		" JOIN collection_groups cg ON cg.id=g.group_id LEFT JOIN catalog_settings s ON s.key='group_cover:'||cg.id LEFT JOIN asset_covers ac ON ac.asset_id=a.id"+
+		where+" ORDER BY "+order, args...)
 	if err != nil {
 		fail(w, 500, err)
 		return
@@ -202,13 +204,17 @@ func (l *Library) listGroups(w http.ResponseWriter, r *http.Request) {
 	items := []mediaGroup{}
 	indices := map[string]int{}
 	filenames := map[string]string{}
+	thumbExt := map[string]string{}
+	coverRev := map[string]string{}
 	for rows.Next() {
-		var groupID, name, assetID, filename, coverID string
-		if err = rows.Scan(&groupID, &name, &assetID, &filename, &coverID); err != nil {
+		var groupID, name, assetID, filename, ext, coverID, rev string
+		if err = rows.Scan(&groupID, &name, &assetID, &filename, &ext, &coverID, &rev); err != nil {
 			fail(w, 500, err)
 			return
 		}
 		filenames[assetID] = filename
+		thumbExt[assetID] = ext
+		coverRev[assetID] = rev
 		index, exists := indices[groupID]
 		if !exists {
 			index = len(items)
@@ -222,6 +228,15 @@ func (l *Library) listGroups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows.Close()
+	thumbnailURL := func(hash string, fallback bool) string {
+		if rev := coverRev[hash]; rev != "" {
+			return "/curio/media/" + hash + "/thumbnail?cover=" + rev
+		}
+		if thumbExt[hash] != "" || fallback {
+			return "/curio/media/" + hash + "/thumbnail"
+		}
+		return ""
+	}
 	for i := range items {
 		group := &items[i]
 		slices.SortFunc(group.AssetIDs, func(left, right string) int {
@@ -240,7 +255,20 @@ func (l *Library) listGroups(w http.ResponseWriter, r *http.Request) {
 		if !matched {
 			group.CoverAssetID = group.AssetIDs[0]
 		}
-		group.CoverURL = l.coverThumbnailURL(group.CoverAssetID)
+		group.CoverURL = thumbnailURL(group.CoverAssetID, true)
+		// Supply up to 3 revision-aware stack sheet URLs so collapsed cards need no member fetch.
+		previews := make([]string, 0, min(3, len(group.AssetIDs)))
+		previews = append(previews, thumbnailURL(group.CoverAssetID, false))
+		for _, hash := range group.AssetIDs {
+			if len(previews) >= 3 {
+				break
+			}
+			if hash == group.CoverAssetID {
+				continue
+			}
+			previews = append(previews, thumbnailURL(hash, false))
+		}
+		group.PreviewURLs = previews
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
 }

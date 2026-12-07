@@ -226,28 +226,86 @@ func acceptsGzip(header string) bool {
 
 func (l *Library) info(w http.ResponseWriter, r *http.Request) {
 	scope := requestScope(r.URL.Query())
-	base := " FROM assets a WHERE a.purge_pending=0 AND " + scopeSQL(scope)
-	out := map[string]any{"name": "Curio", "version": Version, "chunkSize": ChunkSize, "workers": l.Workers, "gpuSlots": cap(l.GPU), "cpuOperations": cap(l.CPU), "scope": scope}
-	for key, condition := range map[string]string{"total": "a.trashed_at='' AND " + allMaterialsSQL, "catalogTotal": "a.trashed_at=''", "screenshots": "a.trashed_at='' AND " + screenshotSQL, "starred": "a.trashed_at='' AND a.starred=1", "unorganized": "a.trashed_at='' AND NOT " + organizedSQL, "trash": "a.trashed_at!=''", "queued": "a.status IN ('queued','processing')", "errors": "a.status='error'"} {
-		var n int64
-		if err := l.DB.QueryRow("SELECT count(*)" + base + " AND " + condition).Scan(&n); err != nil {
-			fail(w, 500, err)
-			return
-		}
-		out[key] = n
-	}
-	var size int64
-	if err := l.DB.QueryRow("SELECT COALESCE(sum(" + storedSizeSQL + "),0)" + base).Scan(&size); err != nil {
+	var total, catalogTotal, screenshots, starred, unorganized, trash, queued, errCount, size int64
+	err := l.readDB().QueryRow(`SELECT
+ COALESCE(sum(CASE WHEN a.trashed_at='' AND `+allMaterialsSQL+` THEN 1 ELSE 0 END),0),
+ COALESCE(sum(CASE WHEN a.trashed_at='' THEN 1 ELSE 0 END),0),
+ COALESCE(sum(CASE WHEN a.trashed_at='' AND `+screenshotSQL+` THEN 1 ELSE 0 END),0),
+ COALESCE(sum(CASE WHEN a.trashed_at='' AND a.starred=1 THEN 1 ELSE 0 END),0),
+ COALESCE(sum(CASE WHEN a.trashed_at='' AND NOT `+organizedSQL+` THEN 1 ELSE 0 END),0),
+ COALESCE(sum(CASE WHEN a.trashed_at!='' THEN 1 ELSE 0 END),0),
+ COALESCE(sum(CASE WHEN a.status IN ('queued','processing') THEN 1 ELSE 0 END),0),
+ COALESCE(sum(CASE WHEN a.status='error' THEN 1 ELSE 0 END),0),
+ COALESCE(sum(`+storedSizeSQL+`),0)
+ FROM assets a WHERE a.purge_pending=0 AND `+scopeSQL(scope)).Scan(&total, &catalogTotal, &screenshots, &starred, &unorganized, &trash, &queued, &errCount, &size)
+	if err != nil {
 		fail(w, 500, err)
 		return
 	}
-	out["bytes"] = size
-	writeJSON(w, 200, out)
+	writeJSON(w, 200, map[string]any{
+		"name": "Curio", "version": Version, "chunkSize": ChunkSize,
+		"workers": l.Workers, "gpuSlots": cap(l.GPU), "cpuOperations": cap(l.CPU),
+		"scope": scope, "total": total, "catalogTotal": catalogTotal,
+		"screenshots": screenshots, "starred": starred, "unorganized": unorganized,
+		"trash": trash, "queued": queued, "errors": errCount, "bytes": size,
+	})
 }
 
-func assetFilter(q url.Values) (string, []any, error) {
+func assetFilter(q url.Values, driver string) (string, string, []any, error) {
+	group := q.Get("group")
+	if group != "" && !validID.MatchString(group) {
+		return "", "", nil, fmt.Errorf("分组编号无效")
+	}
+	collection := q.Get("collection")
+	if collection != "" && !validID.MatchString(collection) {
+		return "", "", nil, fmt.Errorf("分类编号无效")
+	}
+	tag := q.Get("tag")
+	if tag != "" && !validID.MatchString(tag) {
+		return "", "", nil, fmt.Errorf("分类编号无效")
+	}
+	game := q.Get("game")
+	if game != "" && game != "unassigned" && !validID.MatchString(game) {
+		return "", "", nil, fmt.Errorf("游戏编号无效")
+	}
+	// Drive narrow relational filters from their membership index instead of assets_purge.
+	from := " FROM assets a"
 	where := " WHERE a.purge_pending=0 AND " + scopeSQL(requestScope(q))
 	args := []any{}
+	var skipGroup, skipCollection, skipTag, skipGame bool
+	switch {
+	case driver == "group_members":
+		from = " FROM collection_group_assets g CROSS JOIN assets a ON a.id=g.asset_id"
+		where = " WHERE g.collection_id=? AND a.purge_pending=0 AND " + scopeSQL(requestScope(q))
+		args = append(args, collection)
+		skipCollection = true
+	case q.Get("ids") != "":
+	case group != "":
+		from = " FROM collection_group_assets fg CROSS JOIN assets a ON a.id=fg.asset_id"
+		where = " WHERE fg.group_id=? AND a.purge_pending=0 AND " + scopeSQL(requestScope(q))
+		args = append(args, group)
+		skipGroup = true
+		if collection != "" {
+			where += " AND fg.collection_id=?"
+			args = append(args, collection)
+			skipCollection = true
+		}
+	case collection != "":
+		from = " FROM asset_collections fc CROSS JOIN assets a ON a.id=fc.asset_id"
+		where = " WHERE fc.collection_id=? AND a.purge_pending=0 AND " + scopeSQL(requestScope(q))
+		args = append(args, collection)
+		skipCollection = true
+	case tag != "":
+		from = " FROM asset_tags ft CROSS JOIN assets a ON a.id=ft.asset_id"
+		where = " WHERE ft.tag_id=? AND a.purge_pending=0 AND " + scopeSQL(requestScope(q))
+		args = append(args, tag)
+		skipTag = true
+	case game != "" && game != "unassigned":
+		from = " FROM screenshots fs CROSS JOIN assets a ON a.id=fs.asset_id"
+		where = " WHERE fs.game_id=? AND fs.enabled=1 AND a.purge_pending=0 AND " + scopeSQL(requestScope(q))
+		args = append(args, game)
+		skipGame = true
+	}
 	if q.Get("trash") == "1" {
 		where += " AND a.trashed_at!=''"
 	} else {
@@ -267,20 +325,17 @@ func assetFilter(q url.Values) (string, []any, error) {
 	} else if q.Get("screenshot") == "0" {
 		where += " AND NOT " + screenshotSQL
 	}
-	if value := q.Get("game"); value != "" {
-		if value == "unassigned" {
+	if game != "" && !skipGame {
+		if game == "unassigned" {
 			where += " AND EXISTS(SELECT 1 FROM screenshots s WHERE s.asset_id=a.id AND s.enabled=1 AND s.game_id IS NULL)"
 		} else {
-			if !validID.MatchString(value) {
-				return "", nil, fmt.Errorf("游戏编号无效")
-			}
 			where += " AND EXISTS(SELECT 1 FROM screenshots s WHERE s.asset_id=a.id AND s.enabled=1 AND s.game_id=?)"
-			args = append(args, value)
+			args = append(args, game)
 		}
 	}
 	if value := q.Get("q"); value != "" {
 		if len(value) > 512 {
-			return "", nil, fmt.Errorf("搜索内容太长")
+			return "", "", nil, fmt.Errorf("搜索内容太长")
 		}
 		where += ` AND (instr(lower(a.name),lower(?))>0 OR instr(lower(a.title),lower(?))>0 OR instr(lower(a.notes),lower(?))>0 OR instr(lower(a.source_url),lower(?))>0 OR instr(lower(a.author),lower(?))>0 OR EXISTS(SELECT 1 FROM asset_tags j JOIN tags t ON t.id=j.tag_id WHERE j.asset_id=a.id AND instr(lower(t.name),lower(?))>0) OR EXISTS(SELECT 1 FROM asset_collections j JOIN collections c ON c.id=j.collection_id WHERE j.asset_id=a.id AND instr(lower(c.name),lower(?))>0) OR EXISTS(SELECT 1 FROM screenshots s JOIN games g ON g.id=s.game_id WHERE s.asset_id=a.id AND s.enabled=1 AND (instr(lower(g.name),lower(?))>0 OR instr(g.steam_app_id,?)>0)))`
 		for i := 0; i < 9; i++ {
@@ -289,7 +344,7 @@ func assetFilter(q url.Values) (string, []any, error) {
 	}
 	if value := q.Get("kind"); value != "" {
 		if value != "image" && value != "animation" && value != "video" {
-			return "", nil, fmt.Errorf("媒体类型无效")
+			return "", "", nil, fmt.Errorf("媒体类型无效")
 		}
 		where += " AND a.kind=?"
 		args = append(args, value)
@@ -298,27 +353,23 @@ func assetFilter(q url.Values) (string, []any, error) {
 		where += " AND a.format=?"
 		args = append(args, strings.ToLower(strings.TrimPrefix(value, ".")))
 	}
-	for _, entry := range []struct{ param, table, col string }{{"tag", "asset_tags", "tag_id"}, {"collection", "asset_collections", "collection_id"}} {
-		if value := q.Get(entry.param); value != "" {
-			if !validID.MatchString(value) {
-				return "", nil, fmt.Errorf("分类编号无效")
-			}
-			where += " AND EXISTS(SELECT 1 FROM " + entry.table + " j WHERE j.asset_id=a.id AND j." + entry.col + "=?)"
-			args = append(args, value)
-		}
+	if tag != "" && !skipTag {
+		where += " AND EXISTS(SELECT 1 FROM asset_tags j WHERE j.asset_id=a.id AND j.tag_id=?)"
+		args = append(args, tag)
 	}
-	if value := q.Get("group"); value != "" {
-		if !validID.MatchString(value) {
-			return "", nil, fmt.Errorf("分组编号无效")
-		}
+	if collection != "" && !skipCollection {
+		where += " AND EXISTS(SELECT 1 FROM asset_collections j WHERE j.asset_id=a.id AND j.collection_id=?)"
+		args = append(args, collection)
+	}
+	if group != "" && !skipGroup {
 		where += " AND EXISTS(SELECT 1 FROM collection_group_assets g WHERE g.asset_id=a.id AND g.group_id=?)"
-		args = append(args, value)
+		args = append(args, group)
 	}
 	for _, entry := range []struct{ param, column, operator string }{{"minWidth", "width", ">="}, {"maxWidth", "width", "<="}, {"minHeight", "height", ">="}, {"maxHeight", "height", "<="}, {"minDuration", "duration", ">="}, {"maxDuration", "duration", "<="}, {"minSize", "size", ">="}, {"maxSize", "size", "<="}} {
 		if raw := q.Get(entry.param); raw != "" {
 			value, err := strconv.ParseFloat(raw, 64)
 			if err != nil || value < 0 || value > 1e15 {
-				return "", nil, fmt.Errorf("筛选数值无效")
+				return "", "", nil, fmt.Errorf("筛选数值无效")
 			}
 			where += " AND a." + entry.column + entry.operator + "?"
 			args = append(args, value)
@@ -333,9 +384,9 @@ func assetFilter(q url.Values) (string, []any, error) {
 	case "portrait":
 		where += " AND a.height>a.width AND a.width>0"
 	default:
-		return "", nil, fmt.Errorf("横竖比例无效")
+		return "", "", nil, fmt.Errorf("横竖比例无效")
 	}
-	return where, args, nil
+	return from, where, args, nil
 }
 
 func pageNumber(q url.Values, key string, defaultValue, minValue, maxValue int) int {
@@ -374,7 +425,7 @@ func assetOrder(q url.Values) (string, error) {
 
 func (l *Library) listAssets(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	where, args, err := assetFilter(q)
+	from, where, args, err := assetFilter(q, "")
 	if err != nil {
 		fail(w, 400, err)
 		return
@@ -392,56 +443,89 @@ func (l *Library) listAssets(w http.ResponseWriter, r *http.Request) {
 		}
 		maximum = 2000
 	}
-	var total int64
-	if err = l.DB.QueryRow("SELECT count(*) FROM assets a"+where, args...).Scan(&total); err != nil {
-		fail(w, 500, err)
-		return
-	}
 	order, err := assetOrder(q)
 	if err != nil {
 		fail(w, 400, err)
 		return
 	}
-	entryTotal := total
+	limit := pageNumber(q, "limit", 120, 1, maximum)
+	offset := pageNumber(q, "offset", 0, 0, 100000000)
+	var total, entryTotal int64
+	items := []Asset{}
 	if q.Get("grouped") == "1" && q.Get("collection") != "" && q.Get("group") == "" && q.Get("ids") == "" {
-		// Page by gallery entries, not by the hidden cards inside collapsed groups.
-		filterWhere := where
-		filterArgs := append([]any{}, args...)
-		where += ` AND (NOT EXISTS(SELECT 1 FROM collection_group_assets g WHERE g.asset_id=a.id AND g.collection_id=?)
- OR a.id IN (SELECT id FROM (SELECT a.id,ROW_NUMBER() OVER(PARTITION BY g.group_id ORDER BY ` + order + `) AS group_rank
- FROM assets a JOIN collection_group_assets g ON g.asset_id=a.id AND g.collection_id=?` + filterWhere + `) WHERE group_rank=1))`
-		args = append(args, q.Get("collection"), q.Get("collection"))
-		args = append(args, filterArgs...)
-		if err = l.DB.QueryRow("SELECT count(*) FROM assets a"+where, args...).Scan(&entryTotal); err != nil {
+		// Page by gallery entries in a single pass, keeping group anchors ahead of ordinary media.
+		query := `WITH matched AS MATERIALIZED (
+ SELECT a.id,
+  CASE WHEN cg.group_id IS NULL THEN 1 ELSE ROW_NUMBER() OVER(PARTITION BY cg.group_id ORDER BY ` + order + `) END AS grp_rn,
+  ROW_NUMBER() OVER(ORDER BY (cg.group_id IS NOT NULL) DESC,` + order + `) AS sort_pos
+ ` + from + `
+ LEFT JOIN collection_group_assets cg ON cg.collection_id=fc.collection_id AND cg.asset_id=a.id
+ ` + where + `
+),
+totals AS (
+ SELECT count(*) AS total_assets,
+  COALESCE(sum(CASE WHEN grp_rn=1 THEN 1 ELSE 0 END),0) AS entry_total
+ FROM matched
+)
+SELECT ` + assetColumns + `,t.total_assets,t.entry_total
+FROM matched m
+CROSS JOIN totals t
+CROSS JOIN assets a ON a.id=m.id
+WHERE m.grp_rn=1
+ORDER BY m.sort_pos
+LIMIT ? OFFSET ?`
+		rows, err := l.readDB().Query(query, append(args, limit, offset)...)
+		if err != nil {
 			fail(w, 500, err)
 			return
 		}
-		// Keep group anchors ahead of ordinary media across page boundaries.
-		order = `EXISTS(SELECT 1 FROM collection_group_assets g WHERE g.asset_id=a.id AND g.collection_id=?) DESC,` + order
-		args = append(args, q.Get("collection"))
-	}
-	limit := pageNumber(q, "limit", 120, 1, maximum)
-	offset := pageNumber(q, "offset", 0, 0, 100000000)
-	rows, err := l.DB.Query("SELECT "+assetColumns+" FROM assets a"+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", append(args, limit, offset)...)
-	if err != nil {
-		fail(w, 500, err)
-		return
-	}
-	items := []Asset{}
-	for rows.Next() {
-		a, e := scanAsset(rows)
-		if e != nil {
-			rows.Close()
-			fail(w, 500, e)
+		for rows.Next() {
+			a, e := scanAssetRow(rows, &total, &entryTotal)
+			if e != nil {
+				rows.Close()
+				fail(w, 500, e)
+				return
+			}
+			items = append(items, a)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			fail(w, 500, err)
 			return
 		}
-		items = append(items, a)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		fail(w, 500, err)
-		return
+		if len(items) == 0 && offset > 0 {
+			if err = l.readDB().QueryRow("SELECT count(*)"+from+where, args...).Scan(&total); err != nil {
+				fail(w, 500, err)
+				return
+			}
+		}
+	} else {
+		if err = l.readDB().QueryRow("SELECT count(*)"+from+where, args...).Scan(&total); err != nil {
+			fail(w, 500, err)
+			return
+		}
+		entryTotal = total
+		rows, err := l.readDB().Query("SELECT "+assetColumns+from+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", append(args, limit, offset)...)
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
+		for rows.Next() {
+			a, e := scanAsset(rows)
+			if e != nil {
+				rows.Close()
+				fail(w, 500, e)
+				return
+			}
+			items = append(items, a)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
 	}
 	if err = l.hydrate(items); err != nil {
 		fail(w, 500, err)
@@ -455,7 +539,7 @@ func (l *Library) listAssets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (l *Library) assetDetail(w http.ResponseWriter, r *http.Request) {
-	a, err := scanAsset(l.DB.QueryRow("SELECT "+assetColumns+" FROM assets a WHERE a.id=? AND a.purge_pending=0 AND "+scopeSQL(requestScope(r.URL.Query())), chi.URLParam(r, "id")))
+	a, err := scanAsset(l.readDB().QueryRow("SELECT "+assetColumns+" FROM assets a WHERE a.id=? AND a.purge_pending=0 AND "+scopeSQL(requestScope(r.URL.Query())), chi.URLParam(r, "id")))
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, 404, "未找到媒体")
 		return
@@ -472,20 +556,36 @@ func (l *Library) assetDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, items[0])
 }
 
+func derivativeContentType(ext string) string {
+	if ct := mime.TypeByExtension("." + ext); ct != "" {
+		return ct
+	}
+	switch ext {
+	case "webp":
+		return "image/webp"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "png":
+		return "image/png"
+	}
+	return ""
+}
+
 func (l *Library) media(w http.ResponseWriter, r *http.Request) {
 	hash := chi.URLParam(r, "id")
 	if !validHash.MatchString(hash) {
 		http.NotFound(w, r)
 		return
 	}
-	a, err := l.asset(hash)
+	a, err := l.mediaAsset(hash)
 	if err != nil || a.purgePending {
 		http.NotFound(w, r)
 		return
 	}
 	kind := chi.URLParam(r, "kind")
 	if (kind == "thumbnail" || kind == "cover") && a.Kind == "video" && a.Cover != nil {
-		if requested := r.URL.Query().Get("cover"); requested != "" && requested != a.Cover.Revision {
+		requested := r.URL.Query().Get("cover")
+		if requested != "" && requested != a.Cover.Revision {
 			http.NotFound(w, r)
 			return
 		}
@@ -504,8 +604,13 @@ func (l *Library) media(w http.ResponseWriter, r *http.Request) {
 			frameFailure(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", mime.TypeByExtension("."+a.Cover.Format))
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", derivativeContentType(a.Cover.Format))
+		// Explicit revision URLs are immutable; unversioned cover URLs stay uncached.
+		if requested != "" {
+			w.Header().Set("Cache-Control", "private,max-age=86400")
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		http.ServeFile(w, r, path)
 		return
 	}
@@ -548,12 +653,12 @@ func (l *Library) media(w http.ResponseWriter, r *http.Request) {
 	case "thumbnail":
 		if a.thumbnailExt != "" {
 			path = l.Derived(hash, kind, a.thumbnailExt)
-			contentType = mime.TypeByExtension("." + a.thumbnailExt)
+			contentType = derivativeContentType(a.thumbnailExt)
 		}
 	case "preview":
 		if a.previewExt != "" {
 			path = l.Derived(hash, kind, a.previewExt)
-			contentType = mime.TypeByExtension("." + a.previewExt)
+			contentType = derivativeContentType(a.previewExt)
 		}
 	default:
 		http.NotFound(w, r)
@@ -593,10 +698,8 @@ func (l *Library) media(w http.ResponseWriter, r *http.Request) {
 	if contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
-	if kind == "thumbnail" && a.Kind == "video" {
-		w.Header().Set("Cache-Control", "no-store")
-	} else {
-		w.Header().Set("Cache-Control", "private,max-age=3600")
+	if kind != "source" {
+		w.Header().Set("Cache-Control", "private,max-age=86400")
 	}
 	http.ServeContent(w, r, a.Name, stat.ModTime(), file)
 }
@@ -607,7 +710,7 @@ func (l *Library) downloadAsset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	a, err := l.asset(hash)
+	a, err := l.mediaAsset(hash)
 	if err != nil || a.purgePending {
 		http.NotFound(w, r)
 		return

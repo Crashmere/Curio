@@ -4,11 +4,10 @@ import { Check, ChevronDown, Image, Layers3, MoreHorizontal, Pencil, Plus, Rotat
 import { Asset, AssetPage, base, MediaGroup } from "./api";
 import { GroupFormation, MasonryGallery } from "./MasonryGallery";
 
-export type GalleryEntry = { asset: Asset; group?: undefined } | { group: MediaGroup; items: Asset[]; asset?: undefined };
+export type GalleryEntry = { asset: Asset; group?: undefined } | { group: MediaGroup; items: Asset[]; page?: AssetPage; asset?: undefined };
 
 export function collectionEntries(assets: Asset[], groups: MediaGroup[], pages: Record<string, AssetPage>): GalleryEntry[] {
   const memberships = new Map(groups.flatMap(group => group.assetIds.map(id => [id, group] as const)));
-  const members = new Map([...assets, ...Object.values(pages).flatMap(page => page.items)].map(asset => [asset.id, asset]));
   const seen = new Set<string>();
   const groupEntries: GalleryEntry[] = [];
   const entries: GalleryEntry[] = [];
@@ -17,17 +16,17 @@ export function collectionEntries(assets: Asset[], groups: MediaGroup[], pages: 
     if (!group) entries.push({ asset });
     else if (!seen.has(group.id)) {
       seen.add(group.id);
-      const items = group.assetIds.map(id => members.get(id)).filter((item): item is Asset => !!item);
-      groupEntries.push({ group, items });
+      const page = pages[group.id];
+      groupEntries.push({ group, items: page ? page.items : [], page });
     }
   }
   return [...groupEntries, ...entries];
 }
 
-export function CollectionGallery({ entries, expanded, formation, selected, busy, render, toggle, selectGroup, add, rename, saveName, dissolve }: {
-  entries: GalleryEntry[]; expanded: Set<string>; formation?: GroupFormation;
+export function CollectionGallery({ entries, expanded, loadingGroups, groupErrors, formation, selected, busy, render, toggle, loadMoreGroup, retryGroup, selectGroup, add, rename, saveName, dissolve }: {
+  entries: GalleryEntry[]; expanded: Set<string>; loadingGroups: Set<string>; groupErrors: Record<string, string>; formation?: GroupFormation;
   selected: Set<string>; busy: boolean; render: (asset: Asset, groupOpen?: boolean) => ReactNode;
-  toggle: (group: MediaGroup) => void; selectGroup: (group: MediaGroup) => void;
+  toggle: (group: MediaGroup) => void; loadMoreGroup: (group: MediaGroup) => void; retryGroup: (group: MediaGroup) => void; selectGroup: (group: MediaGroup) => void;
   add: (group: MediaGroup) => void; rename: (group: MediaGroup) => void; dissolve: (group: MediaGroup) => void;
   saveName: (group: MediaGroup, name: string) => Promise<boolean>;
 }) {
@@ -64,16 +63,24 @@ export function CollectionGallery({ entries, expanded, formation, selected, busy
   useEffect(() => { if (busy) setMenu(undefined); }, [busy]);
   return <><MasonryGallery formation={formation}>{entries.map(entry => {
     if (entry.asset) return render(entry.asset);
-    const { group, items } = entry;
+    const { group, items, page } = entry;
     const open = expanded.has(group.id);
+    const loadingGroup = loadingGroups.has(group.id);
+    const groupError = groupErrors[group.id];
     const count = group.assetIds.length;
     const selectedCount = group.assetIds.filter(id => selected.has(id)).length;
     const label = group.name || "未命名分组";
     const coverID = group.coverAssetId || group.assetIds[0];
-    const sheets = [coverID, ...group.assetIds.filter(id => id !== coverID)].slice(0, 3);
+    const sheetIds = [coverID, ...group.assetIds.filter(id => id !== coverID)].slice(0, 3);
+    const sheets = sheetIds.map((id, sheetIndex) => ({
+      id,
+      url: group.previewUrls
+        ? (group.previewUrls[sheetIndex] || "")
+        : (id === coverID && group.coverUrl) || items.find(asset => asset.id === id)?.thumbnailUrl || `${base}media/${id}/thumbnail`
+    }));
     return <article key={group.id} className={`media-group ${open ? "expanded" : "collapsed"} ${selectedCount ? "has-selected" : ""}`} data-group={group.id} data-span={open ? "full" : undefined} aria-label={`${label}，${count} 个素材`}>
       <button className="group-preview" hidden={open} onClick={() => toggle(group)} aria-label={`展开${label}，${count} 个素材`} aria-expanded={open} aria-controls={`group-content-${group.id}`}>
-        <div className="group-stack" aria-hidden="true">{sheets.reverse().map((id, index, ids) => <span className="group-sheet" key={id} style={{ "--sheet": ids.length - index - 1 } as CSSProperties}><Image size={24} strokeWidth={1.2} /><img src={(id === coverID && group.coverUrl) || items.find(asset => asset.id === id)?.thumbnailUrl || `${base}media/${id}/thumbnail`} alt="" loading="eager" decoding="sync" onLoad={event => { event.currentTarget.style.opacity = "1"; }} onError={event => { event.currentTarget.style.opacity = "0"; }} /></span>)}</div>
+        <div className="group-stack" aria-hidden="true">{[...sheets].reverse().map((sheet, index, list) => <span className="group-sheet" key={sheet.id} style={{ "--sheet": list.length - index - 1 } as CSSProperties}><Image size={24} strokeWidth={1.2} />{sheet.url && <img src={sheet.url} alt="" loading="lazy" decoding="async" onLoad={event => { event.currentTarget.style.opacity = "1"; }} onError={event => { event.currentTarget.style.opacity = "0"; }} />}</span>)}</div>
       </button>
       <header className="group-heading">
         <div className="group-toggle group-heading-expanded" hidden={!open} onPointerDownCapture={event => {
@@ -103,10 +110,25 @@ export function CollectionGallery({ entries, expanded, formation, selected, busy
           }}><MoreHorizontal size={18} /></button>
         </div>
       </header>
-      <div className="group-content" id={`group-content-${group.id}`} hidden={!open}>
-        <MasonryGallery className="group-gallery">{items.map(asset => render(asset, open))}</MasonryGallery>
+      {open && <div className="group-content" id={`group-content-${group.id}`}>
+        {!page && loadingGroup ? <div className="group-loading" aria-label="正在加载分组素材">
+          <div className="group-loading-grid">{Array.from({ length: Math.min(count, 6) }, (_, i) => <div key={i} className="group-loading-tile" />)}</div>
+        </div> : !page && groupError ? <div className="group-error" role="alert">
+          <span>分组加载失败：{groupError}</span>
+          <button className="button subtle" onClick={() => retryGroup(group)}><RotateCw size={14} />重试</button>
+        </div> : <>
+          <MasonryGallery className="group-gallery">{items.map(asset => render(asset, true))}</MasonryGallery>
+          {page && page.nextOffset != null && <div className="group-load-more">
+            {groupError && <span className="group-load-more-error" role="alert">{groupError}</span>}
+            <button className="button subtle" disabled={loadingGroup || busy} onClick={() => loadMoreGroup(group)}>
+              {loadingGroup && <RotateCw size={14} className="spin" />}
+              {loadingGroup ? "正在加载…" : groupError ? "重试加载" : "加载组内更多"}
+              <span>{items.length} / {count}</span>
+            </button>
+          </div>}
+        </>}
         <button className="group-collapse" onClick={() => toggle(group)}><ChevronDown size={14} />收起分组</button>
-      </div>
+      </div>}
     </article>;
   })}</MasonryGallery>
     {menu && menuGroup && createPortal(<div ref={menuRoot} className="compact-action-menu group-action-menu" style={{ left: menu.left, top: menu.top }} role="menu" aria-label="分组设置">

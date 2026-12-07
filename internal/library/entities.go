@@ -329,13 +329,14 @@ func (l *Library) container(kind, entityID, scope string) (Container, error) {
 		pinned = "pinned"
 		excluded = collectionExcludedSQL
 	}
-	err := l.DB.QueryRow("SELECT c.id,c.name,c.hidden,"+pinned+","+excluded+",c.created_at FROM "+kind+" c WHERE c.id=?", entityID).Scan(&c.ID, &c.Name, &c.Hidden, &c.Pinned, &c.ExcludeFromAll, &c.CreatedAt)
+	err := l.readDB().QueryRow("SELECT c.id,c.name,c.hidden,"+pinned+","+excluded+",c.created_at FROM "+kind+" c WHERE c.id=?", entityID).Scan(&c.ID, &c.Name, &c.Hidden, &c.Pinned, &c.ExcludeFromAll, &c.CreatedAt)
 	if err != nil {
 		return c, err
 	}
 	table, column := relation(kind)
 	predicate := "a.purge_pending=0 AND a.trashed_at='' AND " + scopeSQL(scope)
-	if err = l.DB.QueryRow("SELECT count(*) FROM "+table+" j JOIN assets a ON a.id=j.asset_id WHERE j."+column+"=? AND "+predicate, entityID).Scan(&c.Count); err != nil {
+	// Drive from the membership index so SQLite does not scan assets via assets_purge.
+	if err = l.readDB().QueryRow("SELECT count(*) FROM "+table+" j CROSS JOIN assets a ON a.id=j.asset_id WHERE j."+column+"=? AND "+predicate, entityID).Scan(&c.Count); err != nil {
 		return c, err
 	}
 	var hash string
@@ -343,7 +344,7 @@ func (l *Library) container(kind, entityID, scope string) (Container, error) {
 	if kind == "collections" {
 		preferred = "COALESCE((SELECT value FROM catalog_settings WHERE key='collection_cover:'||j.collection_id),'')"
 	}
-	err = l.DB.QueryRow("SELECT a.id FROM "+table+" j JOIN assets a ON a.id=j.asset_id WHERE j."+column+"=? AND "+predicate+" AND (a.thumbnail_ext!='' OR EXISTS(SELECT 1 FROM asset_covers v WHERE v.asset_id=a.id)) ORDER BY (a.id="+preferred+") DESC,a.created_at DESC,a.id DESC LIMIT 1", entityID).Scan(&hash)
+	err = l.readDB().QueryRow("SELECT a.id FROM "+table+" j CROSS JOIN assets a ON a.id=j.asset_id WHERE j."+column+"=? AND "+predicate+" AND (a.thumbnail_ext!='' OR EXISTS(SELECT 1 FROM asset_covers v WHERE v.asset_id=a.id)) ORDER BY (a.id="+preferred+") DESC,a.created_at DESC,a.id DESC LIMIT 1", entityID).Scan(&hash)
 	if err == nil {
 		c.CoverURL = l.coverThumbnailURL(hash)
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -355,39 +356,75 @@ func (l *Library) container(kind, entityID, scope string) (Container, error) {
 func (l *Library) listContainers(w http.ResponseWriter, r *http.Request, kind string) {
 	scope := requestScope(r.URL.Query())
 	table, column := relation(kind)
-	predicate := "c.hidden=0"
-	if scope == "hidden" {
-		predicate = "(c.hidden=1 OR EXISTS(SELECT 1 FROM " + table + " j JOIN assets a ON a.id=j.asset_id WHERE j." + column + "=c.id AND a.purge_pending=0 AND " + scopeSQL(scope) + "))"
+	pinned := "0"
+	excluded := "0"
+	coverJoin := ""
+	preferred := "0"
+	if kind == "collections" {
+		pinned = "c.pinned"
+		excluded = collectionExcludedSQL
+		coverJoin = "LEFT JOIN catalog_settings cs ON cs.key='collection_cover:'||m.container_id"
+		preferred = "(m.asset_id=COALESCE(cs.value,''))"
 	}
-	rows, err := l.DB.Query("SELECT c.id FROM " + kind + " c WHERE " + predicate + " ORDER BY c.name COLLATE NOCASE,c.id")
+	whereContainer := "c.hidden=0"
+	if scope == "hidden" {
+		whereContainer = "(c.hidden=1 OR COALESCE(cnt.all_cnt,0)>0)"
+	}
+	// Single-pass CTE avoids per-container N+1 queries and prevents driving from assets_purge.
+	query := `WITH scoped_members AS MATERIALIZED (
+ SELECT j.` + column + ` AS container_id,a.id AS asset_id,a.created_at,a.trashed_at,
+  (a.thumbnail_ext!='' OR v.asset_id IS NOT NULL) AS has_thumb,
+  COALESCE(v.revision,'') AS cover_rev
+ FROM ` + table + ` j
+ CROSS JOIN assets a ON a.id=j.asset_id
+ LEFT JOIN asset_covers v ON v.asset_id=a.id
+ WHERE a.purge_pending=0 AND ` + scopeSQL(scope) + `
+),
+counts AS (
+ SELECT container_id,count(*) AS all_cnt,
+  COALESCE(sum(CASE WHEN trashed_at='' THEN 1 ELSE 0 END),0) AS live_cnt
+ FROM scoped_members
+ GROUP BY container_id
+),
+covers AS (
+ SELECT m.container_id,m.asset_id,m.cover_rev,
+  ROW_NUMBER() OVER(PARTITION BY m.container_id ORDER BY ` + preferred + ` DESC,m.created_at DESC,m.asset_id DESC) AS rn
+ FROM scoped_members m
+ ` + coverJoin + `
+ WHERE m.trashed_at='' AND m.has_thumb=1
+)
+SELECT c.id,c.name,c.hidden,` + pinned + `,` + excluded + `,c.created_at,
+ COALESCE(cnt.live_cnt,0),COALESCE(cv.asset_id,''),COALESCE(cv.cover_rev,'')
+FROM ` + kind + ` c
+LEFT JOIN counts cnt ON cnt.container_id=c.id
+LEFT JOIN covers cv ON cv.container_id=c.id AND cv.rn=1
+WHERE ` + whereContainer + `
+ORDER BY c.name COLLATE NOCASE,c.id`
+	rows, err := l.readDB().Query(query)
 	if err != nil {
 		fail(w, 500, err)
 		return
 	}
-	ids := []string{}
+	defer rows.Close()
+	items := []Container{}
 	for rows.Next() {
-		var value string
-		if err = rows.Scan(&value); err != nil {
-			rows.Close()
+		var c Container
+		var coverAssetID, coverRev string
+		if err = rows.Scan(&c.ID, &c.Name, &c.Hidden, &c.Pinned, &c.ExcludeFromAll, &c.CreatedAt, &c.Count, &coverAssetID, &coverRev); err != nil {
 			fail(w, 500, err)
 			return
 		}
-		ids = append(ids, value)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		fail(w, 500, err)
-		return
-	}
-	items := []Container{}
-	for _, value := range ids {
-		c, e := l.container(kind, value, scope)
-		if e != nil {
-			fail(w, 500, e)
-			return
+		if coverAssetID != "" {
+			c.CoverURL = "/curio/media/" + coverAssetID + "/thumbnail"
+			if coverRev != "" {
+				c.CoverURL += "?cover=" + coverRev
+			}
 		}
 		items = append(items, c)
+	}
+	if err = rows.Err(); err != nil {
+		fail(w, 500, err)
+		return
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
 }
@@ -703,14 +740,14 @@ func (l *Library) jobs(w http.ResponseWriter, r *http.Request) {
 	}
 	cutoff := timeBeforeDay()
 	var total int64
-	if err := l.DB.QueryRow("SELECT count(*) FROM assets a"+where, cutoff).Scan(&total); err != nil {
+	if err := l.readDB().QueryRow("SELECT count(*) FROM assets a"+where, cutoff).Scan(&total); err != nil {
 		fail(w, 500, err)
 		return
 	}
 	limit := pageNumber(q, "limit", 120, 1, 240)
 	offset := pageNumber(q, "offset", 0, 0, 100000000)
 	order := "CASE WHEN a.purge_pending=1 THEN 0 WHEN a.status='processing' THEN 1 WHEN a.status='queued' THEN 2 WHEN a.status='error' THEN 3 ELSE 4 END,a.created_at DESC,a.id DESC"
-	rows, err := l.DB.Query("SELECT "+assetColumns+" FROM assets a"+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", cutoff, limit, offset)
+	rows, err := l.readDB().Query("SELECT "+assetColumns+" FROM assets a"+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", cutoff, limit, offset)
 	if err != nil {
 		fail(w, 500, err)
 		return

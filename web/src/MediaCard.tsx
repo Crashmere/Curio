@@ -14,10 +14,11 @@ export function MediaCard({ asset, tagId, collectionId, selected, selecting, act
   useEffect(() => { setFailed(false); setRetryStamp(0); }, [asset.thumbnailUrl, asset.status]);
   useEffect(() => { retry(); }, [retryKey]);
   useEffect(() => {
+    if (!failed) return;
     const online = () => retry();
     window.addEventListener("online", online);
     return () => window.removeEventListener("online", online);
-  }, []);
+  }, [failed]);
   useEffect(() => { if (!active) setHover(false); }, [active]);
   const animationPreview = active && hover && asset.kind === "animation" && asset.size < 30 * 1024 * 1024 && !!asset.previewUrl;
   const thumbnail = asset.thumbnailUrl && retryStamp ? `${asset.thumbnailUrl}${asset.thumbnailUrl.includes("?") ? "&" : "?"}retry=${retryStamp}` : asset.thumbnailUrl;

@@ -100,7 +100,7 @@ var errPlaybackAlpha = errors.New("此透明视频无法生成保留透明通道
 func (l *Library) playbackAllowed(hash string) error {
 	var kind string
 	var pending bool
-	err := l.DB.QueryRow("SELECT kind,purge_pending FROM assets WHERE id=?", hash).Scan(&kind, &pending)
+	err := l.readDB().QueryRow("SELECT kind,purge_pending FROM assets WHERE id=?", hash).Scan(&kind, &pending)
 	if err != nil {
 		return err
 	}

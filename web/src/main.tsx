@@ -11,7 +11,7 @@ import { CollectionGallery, collectionEntries } from "./CollectionGallery";
 import { CollectionSimilarity } from "./CollectionSimilarity";
 import { GroupFormation, MasonryGallery } from "./MasonryGallery";
 import { GroupEditor } from "./GroupEditor";
-import { loadAssetIds, prepareGroupMedia } from "./groupMedia";
+import { GROUP_PAGE_SIZE, loadAssetIds, loadGroupSlice } from "./groupMedia";
 import { EntityPicker } from "./EntityPicker";
 import { EntityGrid } from "./EntityGrid";
 import { CollectionIndex } from "./CollectionIndex";
@@ -55,6 +55,9 @@ function App() {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [groups, setGroups] = useState<MediaGroup[]>([]);
   const [groupPages, setGroupPages] = useState<Record<string, AssetPage>>({});
+  const [groupLoading, setGroupLoading] = useState(new Set<string>());
+  const [groupErrors, setGroupErrors] = useState<Record<string, string>>({});
+  const [extraAssets, setExtraAssets] = useState<Record<string, Asset>>({});
   const [expandedGroups, setExpandedGroups] = useState(new Set<string>());
   const [groupFormation, setGroupFormation] = useState<GroupFormation>();
   const [total, setTotal] = useState(0);
@@ -72,13 +75,20 @@ function App() {
   const [jobFilter, setJobFilter] = useState<JobFilter>("all");
   const [jobTotal, setJobTotal] = useState(0);
   const [jobNextOffset, setJobNextOffset] = useState<number | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedCatalogScope, setLoadedCatalogScope] = useState<Scope | "">("");
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState("");
+  const [viewLoading, setViewLoading] = useState(true);
+  const [viewError, setViewError] = useState("");
   const contentKey = JSON.stringify([scope, view, tagId, collectionId, gameId, view === "jobs" ? jobFilter : ""]);
   const [loadedKey, setLoadedKey] = useState("");
-  const contentReady = loadedKey === contentKey;
+  const indexView = view === "collections" || view === "tags" || view === "games";
+  const catalogReady = loadedCatalogScope === scope;
+  const contentReady = indexView ? catalogReady : loadedKey === contentKey;
+  const loading = indexView ? (catalogLoading && !catalogReady) : viewLoading;
+  const error = indexView ? catalogError : viewError;
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreFailed, setLoadMoreFailed] = useState(false);
-  const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [selected, setSelected] = useState(new Set<string>());
   const [selecting, setSelecting] = useState(false);
@@ -112,6 +122,12 @@ function App() {
   const selectionRequest = useRef<AbortController | null>(null);
   const galleryRequest = useRef<AbortController | null>(null);
   const loadMoreRequest = useRef<AbortController | null>(null);
+  const groupControllers = useRef(new Map<string, AbortController>());
+  const extraSelectionController = useRef<AbortController | null>(null);
+  const assetsRef = useRef(assets); assetsRef.current = assets;
+  const groupPagesRef = useRef(groupPages); groupPagesRef.current = groupPages;
+  const extraAssetsRef = useRef(extraAssets); extraAssetsRef.current = extraAssets;
+  const expandedGroupsRef = useRef(expandedGroups); expandedGroupsRef.current = expandedGroups;
   const loadMoreTarget = useRef<HTMLDivElement>(null);
   const selectionBar = useRef<HTMLDivElement>(null);
   const polling = useRef(false);
@@ -134,7 +150,7 @@ function App() {
   const entries = collectionEntries(assets, collectionId && loadedGroupedCollection ? groups : [], groupPages);
   const galleryAssets = entries.flatMap(entry => entry.asset ? [entry.asset] : expandedGroups.has(entry.group.id) ? entry.items : []);
   const galleryIndices = new Map(galleryAssets.map((asset, index) => [asset.id, index]));
-  const selectedAssets = [...new Map([...assets, ...Object.values(groupPages).flatMap(page => page.items)].map(asset => [asset.id, asset])).values()].filter(asset => selected.has(asset.id));
+  const selectedAssets = [...new Map([...assets, ...Object.values(groupPages).flatMap(page => page.items), ...Object.values(extraAssets)].map(asset => [asset.id, asset])).values()].filter(asset => selected.has(asset.id));
   const selectionComplete = selectedAssets.length === selected.size;
   const selectedAreStarred = selectionComplete && selectedAssets.every(asset => asset.starred);
   const selectedSupportGames = selectionComplete && selectedAssets.every(supportsGameMedia);
@@ -210,10 +226,20 @@ function App() {
     document.addEventListener("visibilitychange", stop); window.addEventListener("offline", stop);
     return () => { clearTimeout(timer); image.src = ""; document.removeEventListener("visibilitychange", stop); window.removeEventListener("offline", stop); };
   }, [viewer?.id, galleryAssets.length]);
+  function abortGroupRequests() {
+    for (const controller of groupControllers.current.values()) controller.abort();
+    groupControllers.current.clear();
+    extraSelectionController.current?.abort();
+    extraSelectionController.current = null;
+    setGroupLoading(new Set());
+    setGroupErrors({});
+  }
   function switchScope() {
+    abortGroupRequests();
     navigate(view, "", "", "replace");
     setScope(value => value === "normal" ? "hidden" : "normal");
-    setAssets([]); setGroups([]); setGroupPages({}); setInfo(undefined); setTags([]); setCollections([]); setGames([]); setJobs([]); setTotal(0); setNextOffset(null);
+    setLoadedCatalogScope(""); setCatalogLoading(true); setCatalogError(""); setViewError("");
+    setAssets([]); setGroups([]); setGroupPages({}); setExtraAssets({}); setInfo(undefined); setTags([]); setCollections([]); setGames([]); setJobs([]); setTotal(0); setNextOffset(null);
     setJobTotal(0); setJobNextOffset(null);
     setModal(null); setQuery(""); setFilters(emptyFilter); setFilterOpen(false); setToast(null);
   }
@@ -420,53 +446,167 @@ function App() {
     }
     return { ...page, items };
   }
+  async function refreshExpandedGroups(groupList: MediaGroup[], baseAssets: Asset[], signal: AbortSignal) {
+    const open = groupList.filter(group => expandedGroupsRef.current.has(group.id));
+    if (!open.length) return {} as Record<string, AssetPage>;
+    const known = new Map(baseAssets.map(asset => [asset.id, asset]));
+    const path = assetPath();
+    const entries = await Promise.all(open.map(async group => {
+      const previous = groupPagesRef.current[group.id]?.items.length || 0;
+      const limit = Math.min(group.assetIds.length, Math.max(GROUP_PAGE_SIZE, previous));
+      const slice = await loadGroupSlice(group, known, path, 0, limit, signal);
+      return [group.id, slice] as const;
+    }));
+    return Object.fromEntries(entries);
+  }
+  async function loadGroupMembers(group: MediaGroup, offset = 0) {
+    const token = pageToken.current;
+    const path = assetPath();
+    groupControllers.current.get(group.id)?.abort();
+    const controller = new AbortController();
+    groupControllers.current.set(group.id, controller);
+    setGroupLoading(previous => new Set(previous).add(group.id));
+    setGroupErrors(previous => {
+      if (!(group.id in previous)) return previous;
+      const next = { ...previous };
+      delete next[group.id];
+      return next;
+    });
+    const known = new Map<string, Asset>();
+    for (const asset of assetsRef.current) known.set(asset.id, asset);
+    for (const asset of Object.values(extraAssetsRef.current)) known.set(asset.id, asset);
+    for (const asset of groupPagesRef.current[group.id]?.items || []) known.set(asset.id, asset);
+    try {
+      const slice = await loadGroupSlice(group, known, path, offset, GROUP_PAGE_SIZE, controller.signal);
+      if (controller.signal.aborted || token !== pageToken.current) return;
+      setGroupPages(previous => {
+        if (offset === 0 || !previous[group.id]) return { ...previous, [group.id]: slice };
+        const merged = new Map(previous[group.id].items.map(item => [item.id, item]));
+        for (const item of slice.items) merged.set(item.id, item);
+        const items = group.assetIds.map(id => merged.get(id)).filter((item): item is Asset => !!item);
+        return { ...previous, [group.id]: { items, total: slice.total, nextOffset: slice.nextOffset } };
+      });
+    } catch (error) {
+      if (!controller.signal.aborted && token === pageToken.current) {
+        setGroupErrors(previous => ({ ...previous, [group.id]: error instanceof Error ? error.message : String(error) }));
+      }
+    } finally {
+      if (groupControllers.current.get(group.id) === controller) groupControllers.current.delete(group.id);
+      setGroupLoading(previous => {
+        if (!previous.has(group.id)) return previous;
+        const next = new Set(previous);
+        next.delete(group.id);
+        return next;
+      });
+    }
+  }
   async function reloadGallery(signal: AbortSignal, token: number) {
+    abortGroupRequests();
     const [content, groupList] = await Promise.all([
       loadPages(signal),
-      collectionId ? api<{ items: MediaGroup[] }>(groupsPath(), undefined, undefined, signal) : Promise.resolve({ items: [] })
+      collectionId && groupedCollection ? api<{ items: MediaGroup[] }>(groupsPath(), undefined, undefined, signal) : Promise.resolve({ items: [] })
     ]);
-    const prepared = await prepareGroupMedia(content.items, groupList.items, assetPath(), signal);
+    const prepared = await refreshExpandedGroups(groupList.items, content.items, signal);
     if (signal.aborted || token !== pageToken.current) return;
     setAssets(content.items); setTotal(content.total); setNextOffset(content.nextOffset);
-    setGroups(groupList.items); setGroupPages(prepared);
+    setGroups(groupList.items); setGroupPages(prepared); setExtraAssets({});
     setLoadedGroupedCollection(groupedCollection);
     const available = new Set([...content.items.map(asset => asset.id), ...groupList.items.flatMap(group => group.assetIds)]);
     setSelected(previous => new Set([...previous].filter(id => available.has(id))));
     lastSelected.current = -1;
   }
+  // Effect A: Global catalog state (sidebar counts, tags, collections, games, index layout).
   useEffect(() => {
     const controller = new AbortController();
     const layoutEpoch = collectionLayoutEpoch.current;
-    loadMoreRequest.current?.abort(); loadMoreRequest.current = null;
-    if (galleryRequest.current) {
-      galleryRequest.current.abort(); galleryRequest.current = null; setBusy(false);
-    }
-    setGroupFormation(undefined);
-    cancelSelectAll();
-    pageToken.current++;
-    lastSelected.current = -1;
-    setLoading(true); setLoadingMore(false); setLoadMoreFailed(false); setError("");
-    const load = async () => {
+    setCatalogLoading(true); setCatalogError("");
+    const loadCatalog = async () => {
       try {
-        const [information, tagList, collectionList, assetContent, jobContent, groupList, gameList, layout] = await Promise.all([
+        const [information, tagList, collectionList, gameList, layout] = await Promise.all([
           api<Info>(scoped("info", scope), undefined, undefined, controller.signal),
           api<{ items: Entity[] }>(scoped("tags", scope), undefined, undefined, controller.signal),
           api<{ items: Entity[] }>(scoped("collections", scope), undefined, undefined, controller.signal),
-          assetView ? loadPages(controller.signal) : Promise.resolve(null),
-          view === "jobs" ? loadJobPages(controller.signal) : Promise.resolve(null),
-          collectionId ? api<{ items: MediaGroup[] }>(groupsPath(), undefined, undefined, controller.signal) : Promise.resolve({ items: [] }),
           api<{ items: Game[] }>(scoped("games", scope), undefined, undefined, controller.signal),
           api<CollectionGroupState>("collection-groups", undefined, undefined, controller.signal)
         ]);
-        const prepared = assetContent ? await prepareGroupMedia(assetContent.items, groupList.items, assetPath(), controller.signal) : {};
         if (controller.signal.aborted) return;
-        setLoadedKey(contentKey);
         setInfo(information); setTags(tagList.items || []);
         if (layoutEpoch === collectionLayoutEpoch.current) setCollections(collectionList.items || []);
         if (layout && layoutEpoch === collectionLayoutEpoch.current && !collectionLayoutSaving.current) adoptCollectionLayout(layout);
         setGames(gameList.items);
+        setLoadedCatalogScope(scope);
+      } catch (error) {
+        if (!controller.signal.aborted) setCatalogError(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (!controller.signal.aborted) setCatalogLoading(false);
+      }
+    };
+    void loadCatalog();
+    return () => controller.abort();
+  }, [scope, refresh]);
+  // Silently refresh index views only when navigating into them while the catalog is already loaded.
+  const lastIndexViewRef = useRef<View>(view);
+  useEffect(() => {
+    const entered = lastIndexViewRef.current !== view;
+    lastIndexViewRef.current = view;
+    if (!entered || !indexView || !catalogReady) return;
+    const controller = new AbortController();
+    const layoutEpoch = collectionLayoutEpoch.current;
+    const syncIndex = async () => {
+      try {
+        if (view === "collections") {
+          const [collectionList, layout] = await Promise.all([
+            api<{ items: Entity[] }>(scoped("collections", scope), undefined, undefined, controller.signal),
+            api<CollectionGroupState>("collection-groups", undefined, undefined, controller.signal)
+          ]);
+          if (controller.signal.aborted) return;
+          if (layoutEpoch === collectionLayoutEpoch.current) setCollections(collectionList.items || []);
+          if (layout && layoutEpoch === collectionLayoutEpoch.current && !collectionLayoutSaving.current) adoptCollectionLayout(layout);
+        } else if (view === "tags") {
+          const tagList = await api<{ items: Entity[] }>(scoped("tags", scope), undefined, undefined, controller.signal);
+          if (!controller.signal.aborted) setTags(tagList.items || []);
+        } else if (view === "games") {
+          const gameList = await api<{ items: Game[] }>(scoped("games", scope), undefined, undefined, controller.signal);
+          if (!controller.signal.aborted) setGames(gameList.items);
+        }
+      } catch { /* Keep the already-loaded index visible if background sync fails. */ }
+    };
+    void syncIndex();
+    return () => controller.abort();
+  }, [scope, view, catalogReady]);
+  // Effect B: Active view content (assets/groups or jobs), decoupled from catalog metadata.
+  useEffect(() => {
+    const controller = new AbortController();
+    loadMoreRequest.current?.abort(); loadMoreRequest.current = null;
+    if (galleryRequest.current) {
+      galleryRequest.current.abort(); galleryRequest.current = null; setBusy(false);
+    }
+    abortGroupRequests();
+    setGroupFormation(undefined);
+    cancelSelectAll();
+    pageToken.current++;
+    lastSelected.current = -1;
+    setLoadingMore(false); setLoadMoreFailed(false);
+    if (indexView) {
+      setViewLoading(false); setViewError("");
+      return () => { controller.abort(); selectionRequest.current?.abort(); galleryRequest.current?.abort(); loadMoreRequest.current?.abort(); };
+    }
+    setViewLoading(true); setViewError("");
+    const load = async () => {
+      try {
+        const [assetContent, jobContent, groupList] = await Promise.all([
+          assetView ? loadPages(controller.signal) : Promise.resolve(null),
+          view === "jobs" ? loadJobPages(controller.signal) : Promise.resolve(null),
+          collectionId && groupedCollection ? api<{ items: MediaGroup[] }>(groupsPath(), undefined, undefined, controller.signal) : Promise.resolve({ items: [] })
+        ]);
+        const prepared = assetContent && collectionId && groupedCollection
+          ? await refreshExpandedGroups(groupList.items, assetContent.items, controller.signal)
+          : {};
+        if (controller.signal.aborted) return;
+        setLoadedKey(contentKey);
         setGroups(groupList.items);
         setGroupPages(prepared);
+        setExtraAssets({});
         // Keep the previous layout until its replacement has matching pagination.
         setLoadedGroupedCollection(groupedCollection);
         if (assetContent) {
@@ -479,19 +619,61 @@ function App() {
           try { const current = await api<Asset>(scoped(`assets/${viewer.id}`, scope), undefined, undefined, controller.signal); if (!controller.signal.aborted) setViewer(current); }
           catch { if (!controller.signal.aborted) setViewer(null); }
         }
-      } catch (error) { if (!controller.signal.aborted) setError(error instanceof Error ? error.message : String(error)); }
-      finally { if (!controller.signal.aborted) setLoading(false); }
+      } catch (error) { if (!controller.signal.aborted) setViewError(error instanceof Error ? error.message : String(error)); }
+      finally { if (!controller.signal.aborted) setViewLoading(false); }
     };
     void load();
-    return () => { controller.abort(); selectionRequest.current?.abort(); galleryRequest.current?.abort(); loadMoreRequest.current?.abort(); };
+    return () => {
+      controller.abort();
+      for (const item of groupControllers.current.values()) item.abort();
+      groupControllers.current.clear();
+      extraSelectionController.current?.abort();
+      extraSelectionController.current = null;
+      selectionRequest.current?.abort(); galleryRequest.current?.abort(); loadMoreRequest.current?.abort();
+    };
   }, [scope, view, tagId, collectionId, gameId, groupedCollection, remoteSearch, filters, sort, jobFilter, refresh]);
+  const loadGroupEvent = useEffectEvent((group: MediaGroup) => void loadGroupMembers(group, 0));
+  useEffect(() => {
+    if (!contentReady || !collectionId || !loadedGroupedCollection || viewLoading) return;
+    for (const id of expandedGroups) {
+      if (groupPages[id] || groupLoading.has(id) || groupErrors[id]) continue;
+      const group = groups.find(item => item.id === id);
+      if (group) loadGroupEvent(group);
+    }
+  }, [contentReady, collectionId, loadedGroupedCollection, viewLoading, expandedGroups, groups, groupPages, groupLoading, groupErrors]);
+  const knownAssetIds = new Set([...assets.map(asset => asset.id), ...Object.values(groupPages).flatMap(page => page.items.map(asset => asset.id)), ...Object.keys(extraAssets)]);
+  const missingSelectedKey = contentReady && !selectingAll && selected.size
+    ? [...selected].filter(id => !knownAssetIds.has(id)).sort().join(",")
+    : "";
+  const loadSelectedEvent = useEffectEvent((ids: string[], signal: AbortSignal) => loadAssetIds(ids, assetPath(), signal));
+  useEffect(() => {
+    extraSelectionController.current?.abort();
+    extraSelectionController.current = null;
+    if (!missingSelectedKey) return;
+    const ids = missingSelectedKey.split(",");
+    const controller = new AbortController();
+    extraSelectionController.current = controller;
+    const token = pageToken.current;
+    void loadSelectedEvent(ids, controller.signal).then(fetched => {
+      if (controller.signal.aborted || token !== pageToken.current) return;
+      setExtraAssets(previous => {
+        const next = { ...previous };
+        for (const item of fetched) next[item.id] = item;
+        return next;
+      });
+    }).catch(() => {});
+    return () => {
+      controller.abort();
+      if (extraSelectionController.current === controller) extraSelectionController.current = null;
+    };
+  }, [missingSelectedKey]);
   const poll = useEffectEvent(async () => {
     if (polling.current || galleryRequest.current || collectionLayoutSaving.current || (view === "jobs" && loadingMore)) return;
     polling.current = true;
     const token = pageToken.current;
     const nameRevision = groupNameRevision.current;
     const layoutEpoch = collectionLayoutEpoch.current;
-    const polledIds = [...new Set([...assets, ...Object.values(groupPages).flatMap(page => page.items)].map(asset => asset.id))].slice(0, 2000);
+    const polledIds = [...new Set([...assets, ...Object.values(groupPages).flatMap(page => page.items), ...Object.values(extraAssets)].map(asset => asset.id))].slice(0, 2000);
     const signal = AbortSignal.timeout(15000);
     try {
       const [information, tagList, collectionList, assetContent, jobContent, currentViewer, groupList, gameList, layout] = await Promise.all([
@@ -501,21 +683,41 @@ function App() {
         assetView && polledIds.length ? loadAssetIds(polledIds, assetPath(), signal) : Promise.resolve(null),
         view === "jobs" ? loadJobPages(signal) : Promise.resolve(null),
         viewer ? api<Asset>(scoped(`assets/${viewer.id}`, scope), undefined, undefined, signal).catch(() => null) : Promise.resolve(null),
-        collectionId ? api<{ items: MediaGroup[] }>(groupsPath(), undefined, undefined, signal) : Promise.resolve({ items: [] }),
+        collectionId && groupedCollection ? api<{ items: MediaGroup[] }>(groupsPath(), undefined, undefined, signal) : Promise.resolve({ items: [] }),
         api<{ items: Game[] }>(scoped("games", scope), undefined, undefined, signal),
         api<CollectionGroupState>("collection-groups", undefined, undefined, signal)
       ]);
-      const prepared = await prepareGroupMedia(assetContent || [...assets, ...Object.values(groupPages).flatMap(page => page.items)], groupList.items, assetPath(), signal);
       if (token !== pageToken.current || nameRevision !== groupNameRevision.current || layoutEpoch !== collectionLayoutEpoch.current) return;
       setInfo(information); setTags(tagList.items || []); setCollections(collectionList.items || []);
       if (layout && !collectionLayoutSaving.current) adoptCollectionLayout(layout);
       setGames(gameList.items);
       setGroups(groupList.items);
-      setGroupPages(prepared);
       if (assetContent) {
         const updated = new Map(assetContent.map(item => [item.id, item]));
-        setAssets(previous => previous.filter(asset => !polledIds.includes(asset.id) || updated.has(asset.id)).map(asset => updated.get(asset.id) || asset));
-        setSelected(previous => new Set([...previous].filter(id => !polledIds.includes(id) || updated.has(id))));
+        const polled = new Set(polledIds);
+        setAssets(previous => previous.filter(asset => !polled.has(asset.id) || updated.has(asset.id)).map(asset => updated.get(asset.id) || asset));
+        setSelected(previous => new Set([...previous].filter(id => !polled.has(id) || updated.has(id))));
+        setExtraAssets(previous => {
+          if (!Object.keys(previous).length) return previous;
+          const next: Record<string, Asset> = {};
+          for (const [id, item] of Object.entries(previous)) {
+            if (!polled.has(id)) next[id] = item;
+            else if (updated.has(id)) next[id] = updated.get(id)!;
+          }
+          return next;
+        });
+        setGroupPages(previous => {
+          const validGroups = new Map(groupList.items.map(group => [group.id, group]));
+          const next: Record<string, AssetPage> = {};
+          for (const [id, page] of Object.entries(previous)) {
+            const group = validGroups.get(id);
+            if (!group) continue;
+            const byId = new Map(page.items.map(item => [item.id, updated.get(item.id) || item]));
+            const items = group.assetIds.map(assetId => byId.get(assetId)).filter((item): item is Asset => !!item && (!polled.has(item.id) || updated.has(item.id)));
+            next[id] = { items, total: group.assetIds.length, nextOffset: items.length < group.assetIds.length ? items.length : null };
+          }
+          return next;
+        });
       }
       if (jobContent) { setJobs(jobContent.items); setJobTotal(jobContent.total); setJobNextOffset(jobContent.nextOffset); }
       if (viewer) setViewer(currentViewer);
@@ -568,10 +770,24 @@ function App() {
     }
   }
   const loadMoreEvent = useEffectEvent(loadMore);
+  const loadMoreGroupEvent = useEffectEvent((group: MediaGroup, offset: number) => void loadGroupMembers(group, offset));
   useEffect(() => {
-    const position = viewer ? galleryAssets.findIndex(item => item.id === viewer.id) : -1;
+    if (!viewer) return;
+    const position = galleryAssets.findIndex(item => item.id === viewer.id);
     if (position >= 0 && !loadedGroupedCollection && position >= galleryAssets.length - 5 && !loadMoreFailed) void loadMoreEvent();
-  }, [viewer?.id, galleryAssets.length, nextOffset, loadMoreFailed, loadedGroupedCollection]);
+    if (loadedGroupedCollection) {
+      for (const group of groups) {
+        if (!expandedGroups.has(group.id) || groupLoading.has(group.id) || groupErrors[group.id]) continue;
+        const page = groupPages[group.id];
+        if (!page || page.nextOffset == null) continue;
+        const idx = page.items.findIndex(item => item.id === viewer.id);
+        if (idx >= 0 && idx >= page.items.length - 5) {
+          loadMoreGroupEvent(group, page.nextOffset);
+          break;
+        }
+      }
+    }
+  }, [viewer?.id, galleryAssets.length, nextOffset, loadMoreFailed, loadedGroupedCollection, groups, expandedGroups, groupPages, groupLoading, groupErrors]);
   useEffect(() => {
     const target = loadMoreTarget.current;
     if (!canAutoLoadMore || !target) return;
@@ -587,7 +803,7 @@ function App() {
     if (next.has(collectionId)) next.delete(collectionId); else next.add(collectionId);
     lastSelected.current = -1;
     setGroupFormation(undefined);
-    setLoading(true);
+    setViewLoading(true);
     setFlatCollections(next);
     try { localStorage.setItem("curio:flat-collections", JSON.stringify([...next])); } catch { /* storage unavailable */ }
   }
@@ -606,7 +822,7 @@ function App() {
       return;
     }
     if (new Set([...selected, ...group.assetIds]).size > 2000) { notify("每次最多选择 2000 项"); return; }
-    // Matching group members are prepared before the collection is displayed.
+    // Missing metadata for collapsed group members is hydrated on demand by the selection effect.
     setSelected(previous => new Set([...previous, ...group.assetIds]));
   }
   async function editGroup(group: MediaGroup | null, action: "create" | "add" | "remove" | "dissolve", name?: string, createIds?: string[]) {
@@ -720,6 +936,7 @@ function App() {
       const replace = (items: Asset[]) => items.map(item => item.id === updated.id ? updated : item);
       setAssets(replace);
       setGroupPages(previous => Object.fromEntries(Object.entries(previous).map(([id, page]) => [id, { ...page, items: replace(page.items) }])));
+      setExtraAssets(previous => updated.id in previous ? { ...previous, [updated.id]: updated } : previous);
       const sameScope = updated.effectiveHidden === (scope === "hidden");
       setViewer(previous => previous?.id === updated.id ? sameScope ? updated : null : previous);
       if (!remove) setSidebarOpen(false);
@@ -859,9 +1076,9 @@ function App() {
   const viewerIndex = viewer ? galleryAssets.findIndex(item => item.id === viewer.id) : -1;
   function renderMedia(asset: Asset, groupOpen?: boolean) {
     const index = galleryIndices.get(asset.id) ?? -1;
-    return <MediaCard key={asset.id} asset={asset} retryKey={refresh} tagId={tagId} collectionId={collectionId} selected={selected.has(asset.id)} selecting={selecting || !!selected.size} active={groupOpen !== false} loading={groupOpen === undefined ? "lazy" : "eager"} open={event => { if (selecting || selected.size || event.ctrlKey || event.metaKey || event.shiftKey) select(asset, index, event.shiftKey); else openViewer(asset); }} select={range => select(asset, index, range)} tagDragKey={tagDragKey} tagBusy={tagBusy} changeTag={(id, tag, remove) => void changeTag(id, tag, remove)} />;
+    return <MediaCard key={asset.id} asset={asset} retryKey={refresh} tagId={tagId} collectionId={collectionId} selected={selected.has(asset.id)} selecting={selecting || !!selected.size} active={groupOpen !== false} loading="lazy" open={event => { if (selecting || selected.size || event.ctrlKey || event.metaKey || event.shiftKey) select(asset, index, event.shiftKey); else openViewer(asset); }} select={range => select(asset, index, range)} tagDragKey={tagDragKey} tagBusy={tagBusy} changeTag={(id, tag, remove) => void changeTag(id, tag, remove)} />;
   }
-  const gallery = collectionId ? <CollectionGallery entries={entries} expanded={expandedGroups} formation={groupFormation} selected={selected} busy={busy || loading || selectingAll} render={renderMedia} toggle={toggleGroup} selectGroup={selectGroup} add={group => void editGroup(group, "add")} rename={group => setModal({ type: "group", group })} saveName={saveGroupName} dissolve={group => void editGroup(group, "dissolve")} />
+  const gallery = collectionId ? <CollectionGallery entries={entries} expanded={expandedGroups} loadingGroups={groupLoading} groupErrors={groupErrors} formation={groupFormation} selected={selected} busy={busy || loading || selectingAll} render={renderMedia} toggle={toggleGroup} loadMoreGroup={group => void loadGroupMembers(group, groupPages[group.id]?.nextOffset ?? 0)} retryGroup={group => void loadGroupMembers(group, groupPages[group.id]?.nextOffset ?? 0)} selectGroup={selectGroup} add={group => void editGroup(group, "add")} rename={group => setModal({ type: "group", group })} saveName={saveGroupName} dissolve={group => void editGroup(group, "dissolve")} />
     : view === "screenshots" ? <div className={`gallery screenshot-gallery ${selecting ? "selecting" : ""}`}>{assets.map(asset => renderMedia(asset))}</div>
     : <MasonryGallery className={selecting ? "selecting" : ""}>{assets.map(asset => renderMedia(asset))}</MasonryGallery>;
   const indexSearch = search.trim().toLocaleLowerCase();

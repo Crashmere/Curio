@@ -1,5 +1,7 @@
 import { api, Asset, AssetPage, MediaGroup } from "./api";
 
+export const GROUP_PAGE_SIZE = 60;
+
 async function bounded<T>(items: T[], concurrency: number, signal: AbortSignal, work: (item: T) => Promise<void>) {
   let cursor = 0;
   let failed = false;
@@ -31,27 +33,21 @@ export async function loadAssetIds(ids: string[], path: string, signal: AbortSig
   return items;
 }
 
-export async function prepareGroupMedia(assets: Asset[], groups: MediaGroup[], path: string, signal: AbortSignal): Promise<Record<string, AssetPage>> {
-  const members = new Map(assets.map(asset => [asset.id, asset]));
-  const ids = [...new Set(groups.flatMap(group => group.assetIds))];
-  const missing = ids.filter(id => !members.has(id));
-  for (const asset of await loadAssetIds(missing, path, signal)) members.set(asset.id, asset);
-  const thumbnails = ids.map(id => members.get(id)?.thumbnailUrl).filter((url): url is string => !!url);
-  await bounded(thumbnails, 8, signal, async url => {
-    const image = new Image();
-    image.loading = "eager";
-    image.decoding = "sync";
-    const cancel = () => { image.src = ""; };
-    signal.addEventListener("abort", cancel, { once: true });
-    try {
-      image.src = url;
-      // Failed derivatives retain the media card's ordinary error placeholder.
-      await image.decode().catch(() => {});
-      signal.throwIfAborted();
-    } finally { signal.removeEventListener("abort", cancel); }
-  });
-  return Object.fromEntries(groups.map(group => {
-    const items = group.assetIds.map(id => members.get(id)).filter((asset): asset is Asset => !!asset);
-    return [group.id, { items, total: items.length, nextOffset: null }];
-  }));
+// Fetch a natural-filename-ordered slice of a group's members on demand without pre-decoding thumbnails.
+export async function loadGroupSlice(
+  group: MediaGroup,
+  known: Map<string, Asset>,
+  path: string,
+  offset: number,
+  limit: number,
+  signal: AbortSignal
+): Promise<{ items: Asset[]; total: number; nextOffset: number | null }> {
+  const slice = group.assetIds.slice(offset, offset + limit);
+  const missing = slice.filter(id => !known.has(id));
+  const fetched = missing.length ? await loadAssetIds(missing, path, signal) : [];
+  const byId = new Map(known);
+  for (const asset of fetched) byId.set(asset.id, asset);
+  const items = slice.map(id => byId.get(id)).filter((asset): asset is Asset => !!asset);
+  const next = offset + slice.length < group.assetIds.length ? offset + slice.length : null;
+  return { items, total: group.assetIds.length, nextOffset: next };
 }

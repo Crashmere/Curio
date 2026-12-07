@@ -154,7 +154,7 @@ func validateCollectionLayout(groups []collectionIndexGroup, order []string, ids
 }
 
 func (l *Library) getCollectionLayout(w http.ResponseWriter, r *http.Request) {
-	tx, err := l.DB.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
+	tx, err := l.readDB().BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		fail(w, 500, err)
 		return

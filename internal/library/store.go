@@ -24,6 +24,7 @@ var validID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type Library struct {
 	DB            *sql.DB
+	ReadDB        *sql.DB
 	Root          string
 	Wake          chan struct{}
 	Workers       int
@@ -127,6 +128,8 @@ PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=10000;
 PRAGMA synchronous=FULL;
+PRAGMA temp_store=MEMORY;
+PRAGMA cache_size=-16000;
 CREATE TABLE IF NOT EXISTS assets (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
  notes TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '',
@@ -234,7 +237,47 @@ func open(root string) (*Library, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Library{DB: db, Root: root, Wake: make(chan struct{}, 1), Workers: 2, GPU: make(chan struct{}, 1), CPU: make(chan struct{}, 2), backgroundCPU: make(chan struct{}, 1), backgroundGPU: make(chan struct{}, 1), locks: map[string]*objectLock{}, active: map[string]*activeJob{}, nativeActive: map[string]*activeJob{}, nativeWake: make(chan struct{}, 1), remuxSlot: make(chan struct{}, 1)}, nil
+	readURL := url.URL{Scheme: "file", Path: filepath.Join(root, "curio.sqlite")}
+	readQuery := readURL.Query()
+	readQuery.Set("mode", "ro")
+	readQuery.Add("_pragma", "busy_timeout(10000)")
+	readQuery.Add("_pragma", "query_only(1)")
+	readQuery.Add("_pragma", "temp_store(MEMORY)")
+	readQuery.Add("_pragma", "cache_size(-16000)")
+	readURL.RawQuery = readQuery.Encode()
+	readDB, err := sql.Open("sqlite", readURL.String())
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	// Concurrent WAL readers avoid blocking gallery and thumbnail requests behind one handle.
+	readDB.SetMaxOpenConns(6)
+	readDB.SetMaxIdleConns(4)
+	if err = readDB.Ping(); err != nil {
+		readDB.Close()
+		db.Close()
+		return nil, err
+	}
+	return &Library{DB: db, ReadDB: readDB, Root: root, Wake: make(chan struct{}, 1), Workers: 2, GPU: make(chan struct{}, 1), CPU: make(chan struct{}, 2), backgroundCPU: make(chan struct{}, 1), backgroundGPU: make(chan struct{}, 1), locks: map[string]*objectLock{}, active: map[string]*activeJob{}, nativeActive: map[string]*activeJob{}, nativeWake: make(chan struct{}, 1), remuxSlot: make(chan struct{}, 1)}, nil
+}
+
+func (l *Library) readDB() *sql.DB {
+	if l.ReadDB != nil {
+		return l.ReadDB
+	}
+	return l.DB
+}
+
+func (l *Library) Close() error {
+	var readErr error
+	if l.ReadDB != nil {
+		readErr = l.ReadDB.Close()
+	}
+	writeErr := l.DB.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return readErr
 }
 
 func (l *Library) Configure(workers, gpuSlots int) error {
@@ -319,10 +362,15 @@ const assetColumns = `a.id,a.name,a.title,a.notes,a.source_url,a.author,a.kind,a
 
 type scanner interface{ Scan(...any) error }
 
-func scanAsset(row scanner) (Asset, error) {
+func scanAsset(row scanner) (Asset, error) { return scanAssetRow(row) }
+
+func scanAssetRow(row scanner, extra ...any) (Asset, error) {
 	var a Asset
 	var cover string
-	err := row.Scan(&a.ID, &a.Name, &a.Title, &a.Notes, &a.SourceURL, &a.Author, &a.Kind, &a.Format, &a.MIME, &a.Size, &a.Width, &a.Height, &a.Duration, &a.HasAlpha, &a.Hidden, &a.Organized, &a.Starred, &a.TrashedAt, &a.CreatedAt, &a.UpdatedAt, &a.Status, &a.Stage, &a.Error, &a.Engine, &a.Progress, &a.thumbnailExt, &a.previewExt, &a.purgePending, &cover, &a.uploadSize, &a.ContentHash)
+	dest := make([]any, 0, 31+len(extra))
+	dest = append(dest, &a.ID, &a.Name, &a.Title, &a.Notes, &a.SourceURL, &a.Author, &a.Kind, &a.Format, &a.MIME, &a.Size, &a.Width, &a.Height, &a.Duration, &a.HasAlpha, &a.Hidden, &a.Organized, &a.Starred, &a.TrashedAt, &a.CreatedAt, &a.UpdatedAt, &a.Status, &a.Stage, &a.Error, &a.Engine, &a.Progress, &a.thumbnailExt, &a.previewExt, &a.purgePending, &cover, &a.uploadSize, &a.ContentHash)
+	dest = append(dest, extra...)
+	err := row.Scan(dest...)
 	a.Normalized = a.ContentHash != a.ID
 	if err == nil {
 		err = json.Unmarshal([]byte(cover), &a.Cover)
@@ -354,7 +402,31 @@ func scanAsset(row scanner) (Asset, error) {
 }
 
 func (l *Library) asset(hash string) (Asset, error) {
-	return scanAsset(l.DB.QueryRow("SELECT "+assetColumns+" FROM assets a WHERE a.id=?", hash))
+	return scanAsset(l.readDB().QueryRow("SELECT "+assetColumns+" FROM assets a WHERE a.id=?", hash))
+}
+
+// mediaAsset loads only the fields needed to serve originals and derivatives on the concurrent read pool.
+func (l *Library) mediaAsset(hash string) (Asset, error) {
+	var a Asset
+	var rev, coverFmt string
+	var coverTime float64
+	var coverW, coverH int
+	err := l.readDB().QueryRow(`SELECT a.id,a.name,a.kind,a.format,a.mime,COALESCE(s.size,a.size),COALESCE(s.hash,a.id),
+ a.thumbnail_ext,a.preview_ext,a.purge_pending,
+ COALESCE(c.revision,''),COALESCE(c.format,''),COALESCE(c.time,0),COALESCE(c.width,0),COALESCE(c.height,0)
+ FROM assets a
+ LEFT JOIN asset_storage s ON s.asset_id=a.id AND s.state='ready'
+ LEFT JOIN asset_covers c ON c.asset_id=a.id
+ WHERE a.id=?`, hash).Scan(&a.ID, &a.Name, &a.Kind, &a.Format, &a.MIME, &a.Size, &a.ContentHash,
+		&a.thumbnailExt, &a.previewExt, &a.purgePending, &rev, &coverFmt, &coverTime, &coverW, &coverH)
+	if err != nil {
+		return a, err
+	}
+	a.Normalized = a.ContentHash != a.ID
+	if rev != "" {
+		a.Cover = &CoverSelection{Time: coverTime, Revision: rev, Width: coverW, Height: coverH, Format: coverFmt}
+	}
+	return a, nil
 }
 
 func (l *Library) hydrate(items []Asset) error {
@@ -379,7 +451,7 @@ func (l *Library) hydrate(items []Asset) error {
 			pinned = "c.pinned"
 			excluded = collectionExcludedSQL
 		}
-		rows, err := l.DB.Query("SELECT j.asset_id,c.id,c.name,c.hidden,"+pinned+","+excluded+" FROM "+rel.join+" j JOIN "+rel.table+" c ON c.id=j."+rel.col+" WHERE j.asset_id IN ("+placeholders+") ORDER BY c.name COLLATE NOCASE", args...)
+		rows, err := l.readDB().Query("SELECT j.asset_id,c.id,c.name,c.hidden,"+pinned+","+excluded+" FROM "+rel.join+" j JOIN "+rel.table+" c ON c.id=j."+rel.col+" WHERE j.asset_id IN ("+placeholders+") ORDER BY c.name COLLATE NOCASE", args...)
 		if err != nil {
 			return err
 		}
@@ -409,7 +481,7 @@ func (l *Library) hydrate(items []Asset) error {
 	for i := range items {
 		items[i].EffectiveHidden = len(items[i].HiddenReasons) > 0
 	}
-	rows, err := l.DB.Query(`SELECT s.asset_id,s.captured_at,s.source,g.id,COALESCE(g.steam_app_id,''),COALESCE(g.name,'')
+	rows, err := l.readDB().Query(`SELECT s.asset_id,s.captured_at,s.source,g.id,COALESCE(g.steam_app_id,''),COALESCE(g.name,'')
  FROM screenshots s LEFT JOIN games g ON g.id=s.game_id WHERE s.enabled=1 AND s.asset_id IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return err

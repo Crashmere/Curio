@@ -29,6 +29,7 @@ export function CollectionIndex({ items, scope, state, searching, busy, query, o
   const root = useRef<HTMLDivElement>(null);
   const [motion] = useState(() => createCollectionDragMotion(() => root.current));
   const [closed, setClosed] = useState(() => ({ normal: readClosed("normal"), hidden: readClosed("hidden") }));
+  const [everOpened, setEverOpened] = useState(() => new Set<string>());
   const [drag, setDrag] = useState<Dragged>();
   const dragging = useRef<Dragged | undefined>(undefined);
   const [cue, setCue] = useState<DropCue>();
@@ -112,7 +113,10 @@ export function CollectionIndex({ items, scope, state, searching, busy, query, o
 
   function toggleGroup(id: string) {
     const next = new Set(closed[scope]);
-    if (next.has(id)) next.delete(id); else next.add(id);
+    if (next.has(id)) {
+      next.delete(id);
+      setEverOpened(previous => previous.has(id) ? previous : new Set(previous).add(id));
+    } else next.add(id);
     setClosed(previous => ({ ...previous, [scope]: next }));
     try { localStorage.setItem(`curio:closed-collection-index-groups:${scope}`, JSON.stringify([...next])); } catch { /* storage unavailable */ }
   }
@@ -210,7 +214,7 @@ export function CollectionIndex({ items, scope, state, searching, busy, query, o
             <div className="collection-group-clip"><div className="entity-grid collections">
               {section.items.map(entity => {
                 const cardCue = cue?.kind === "collection" && cue.id === entity.id && drag?.kind === "collection" && drag.id !== entity.id ? cue.side : undefined;
-                return <EntityCard key={entity.id} entity={entity} kind="collections" open={open} disabled={busy} data-collection-id={entity.id} className={`collection-index-card ${drag?.kind === "collection" && drag.id === entity.id ? "dragging" : ""} ${cardCue ? `drop-${cardCue}` : ""}`} draggable={!busy}
+                return <EntityCard key={entity.id} entity={entity} kind="collections" open={open} disabled={busy} deferCover={collapsed && !everOpened.has(section.id)} data-collection-id={entity.id} className={`collection-index-card ${drag?.kind === "collection" && drag.id === entity.id ? "dragging" : ""} ${cardCue ? `drop-${cardCue}` : ""}`} draggable={!busy}
                   onDragStart={event => startCollectionDrag(event, entity.id, section.id)} onDragOver={event => { if (dragging.current) event.stopPropagation(); over(event, section.id, entity.id); }} onDrop={event => drop(event, section.id, entity.id)}
                   actions={<button className="icon-button collection-menu-toggle" aria-label={`收藏集操作：${entity.name}`} title="收藏集操作" aria-haspopup="menu" aria-expanded={menu?.kind === "collection" && menu.id === entity.id} disabled={busy} onClick={event => showMenu(event, "collection", entity.id)}><MoreHorizontal size={18} /></button>} />;
               })}

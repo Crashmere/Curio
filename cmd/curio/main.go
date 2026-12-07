@@ -91,7 +91,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer l.DB.Close()
+	defer l.Close()
 	if name == "init" {
 		return l.Check(ctx, false)
 	}

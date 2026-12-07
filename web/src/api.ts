@@ -59,7 +59,7 @@ export type Info = {
   chunkSize: number;
 };
 export type AssetPage = { items: Asset[]; total: number; nextOffset: number | null };
-export type MediaGroup = { id: string; name: string; assetIds: string[]; coverAssetId?: string; coverUrl?: string };
+export type MediaGroup = { id: string; name: string; assetIds: string[]; coverAssetId?: string; coverUrl?: string; previewUrls?: string[] };
 export type CollectionIndexGroup = { id: string; name: string; scope: Scope; collectionIds: string[] };
 export type CollectionGroupState = { revision: number; groups: CollectionIndexGroup[]; collectionOrder: string[] };
 export type Patch = {

@@ -26,7 +26,7 @@ func (l *Library) coverTargets(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "素材编号无效")
 		return
 	}
-	tx, err := l.DB.BeginTx(r.Context(), nil)
+	tx, err := l.readDB().BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		fail(w, 500, err)
 		return

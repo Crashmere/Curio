@@ -322,7 +322,7 @@ func (l *Library) frame(w http.ResponseWriter, r *http.Request) {
 func (l *Library) coverThumbnailURL(hash string) string {
 	url := "/curio/media/" + hash + "/thumbnail"
 	var revision string
-	if l.DB.QueryRow("SELECT revision FROM asset_covers WHERE asset_id=?", hash).Scan(&revision) == nil {
+	if l.readDB().QueryRow("SELECT revision FROM asset_covers WHERE asset_id=?", hash).Scan(&revision) == nil {
 		url += "?cover=" + revision
 	}
 	return url

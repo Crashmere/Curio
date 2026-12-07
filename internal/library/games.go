@@ -425,38 +425,62 @@ func gameScopeSQL(scope string) string {
 }
 
 func (l *Library) scopedGames(scope string) ([]Game, error) {
-	predicate := "s.enabled=1 AND a.purge_pending=0 AND a.trashed_at='' AND " + scopeSQL(scope)
-	rows, err := l.DB.Query(`SELECT g.id,COALESCE(g.steam_app_id,''),g.name,
- (SELECT count(*) FROM screenshots s JOIN assets a ON a.id=s.asset_id WHERE s.game_id=g.id AND `+predicate+`),
- COALESCE((SELECT max(s.captured_at) FROM screenshots s JOIN assets a ON a.id=s.asset_id WHERE s.game_id=g.id AND `+predicate+`),'') AS last_captured_at
- FROM games g WHERE `+gameScopeSQL(scope)+`
- ORDER BY last_captured_at DESC,COALESCE(NULLIF(g.name,''),g.steam_app_id) COLLATE NOCASE,g.id`, scope)
+	rows, err := l.readDB().Query(`WITH scoped_shots AS MATERIALIZED (
+ SELECT s.game_id,a.id AS asset_id,s.captured_at,a.created_at,
+  (a.thumbnail_ext!='' OR v.asset_id IS NOT NULL) AS has_thumb,
+  COALESCE(v.revision,'') AS cover_rev
+ FROM screenshots s
+ CROSS JOIN assets a ON a.id=s.asset_id
+ LEFT JOIN asset_covers v ON v.asset_id=a.id
+ WHERE s.enabled=1 AND s.game_id IS NOT NULL AND a.purge_pending=0 AND a.trashed_at='' AND `+scopeSQL(scope)+`
+),
+any_live AS (
+ SELECT DISTINCT s.game_id
+ FROM screenshots s
+ CROSS JOIN assets a ON a.id=s.asset_id
+ WHERE s.enabled=1 AND s.game_id IS NOT NULL AND a.purge_pending=0 AND a.trashed_at=''
+),
+stats AS (
+ SELECT game_id,count(*) AS cnt,COALESCE(max(captured_at),'') AS last_captured_at
+ FROM scoped_shots
+ GROUP BY game_id
+),
+covers AS (
+ SELECT game_id,asset_id,cover_rev,
+  ROW_NUMBER() OVER(PARTITION BY game_id ORDER BY captured_at DESC,created_at DESC,asset_id DESC) AS rn
+ FROM scoped_shots
+ WHERE has_thumb=1
+)
+SELECT g.id,COALESCE(g.steam_app_id,''),g.name,COALESCE(st.cnt,0),COALESCE(st.last_captured_at,''),
+ COALESCE(cv.asset_id,''),COALESCE(cv.cover_rev,'')
+FROM games g
+LEFT JOIN stats st ON st.game_id=g.id
+LEFT JOIN any_live al ON al.game_id=g.id
+LEFT JOIN covers cv ON cv.game_id=g.id AND cv.rn=1
+WHERE st.game_id IS NOT NULL OR (g.created_scope=? AND al.game_id IS NULL)
+ORDER BY COALESCE(st.last_captured_at,'') DESC,COALESCE(NULLIF(g.name,''),g.steam_app_id) COLLATE NOCASE,g.id`, scope)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	items := []Game{}
 	for rows.Next() {
 		var g Game
-		if err = rows.Scan(&g.ID, &g.SteamAppID, &g.Name, &g.Count, &g.LastCapturedAt); err != nil {
-			rows.Close()
+		var coverAssetID, coverRev string
+		if err = rows.Scan(&g.ID, &g.SteamAppID, &g.Name, &g.Count, &g.LastCapturedAt, &coverAssetID, &coverRev); err != nil {
 			return nil, err
 		}
 		g.Pinyin = pinyinOf(g.Name + " " + g.SteamAppID)
+		if coverAssetID != "" {
+			g.CoverURL = "/curio/media/" + coverAssetID + "/thumbnail"
+			if coverRev != "" {
+				g.CoverURL += "?cover=" + coverRev
+			}
+		}
 		items = append(items, g)
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
+	if err = rows.Err(); err != nil {
 		return nil, err
-	}
-	for i := range items {
-		var hash string
-		err = l.DB.QueryRow("SELECT a.id FROM screenshots s JOIN assets a ON a.id=s.asset_id WHERE s.game_id=? AND "+predicate+" AND a.thumbnail_ext!='' ORDER BY s.captured_at DESC,a.created_at DESC,a.id DESC LIMIT 1", items[i].ID).Scan(&hash)
-		if err == nil {
-			items[i].CoverURL = l.coverThumbnailURL(hash)
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
 	}
 	return items, nil
 }

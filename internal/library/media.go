@@ -478,21 +478,42 @@ func (l *Library) image(ctx context.Context, a *Asset, metadata map[string]any, 
 			}
 		}
 		l.stage(a.ID, output.kind, engine+" · libvips", 0)
-		_, err := l.cpuCommand(ctx, "vips", "thumbnail", frame, filepath.Join(work, output.kind+".png")+"[strip,compression=6]", strconv.Itoa(output.maximum), "--height", strconv.Itoa(output.maximum), "--size", size)
+		preserveAlpha := a.HasAlpha || a.Format == "svg" || a.Format == "ico"
+		ext, vipsOpts := "png", "[strip,compression=6]"
+		if output.kind == "thumbnail" {
+			if preserveAlpha {
+				ext, vipsOpts = "webp", "[Q=85,strip]"
+			} else {
+				ext, vipsOpts = "jpg", "[Q=85,strip]"
+			}
+		} else if !preserveAlpha {
+			ext, vipsOpts = "jpg", "[Q=90,strip]"
+		}
+		_, err := l.cpuCommand(ctx, "vips", "thumbnail", frame, filepath.Join(work, output.kind+"."+ext)+vipsOpts, strconv.Itoa(output.maximum), "--height", strconv.Itoa(output.maximum), "--size", size)
 		if err != nil {
 			filter := fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease", output.maximum, output.maximum)
 			if a.Format == "svg" {
 				filter = fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease", output.maximum, output.maximum)
 			}
-			_, err = l.cpuCommand(ctx, "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-threads", "2", "-filter_threads", "1", "-i", input, "-vf", filter, "-frames:v", "1", "-threads", "2", "-y", filepath.Join(work, output.kind+".png"))
+			fallbackExt := "png"
+			ffArgs := []string{"-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-threads", "2", "-filter_threads", "1", "-i", input, "-vf", filter, "-frames:v", "1"}
+			if !preserveAlpha {
+				fallbackExt = "jpg"
+				ffArgs = append(ffArgs, "-q:v", "3")
+			}
+			ffArgs = append(ffArgs, "-threads", "2", "-y", filepath.Join(work, output.kind+"."+fallbackExt))
+			_, err = l.cpuCommand(ctx, "ffmpeg", ffArgs...)
+			if err == nil {
+				ext = fallbackExt
+			}
 		}
 		if err != nil {
 			return err
 		}
 		if output.kind == "thumbnail" {
-			a.thumbnailExt = "png"
+			a.thumbnailExt = ext
 		} else {
-			a.previewExt = "png"
+			a.previewExt = ext
 		}
 	}
 	return nil

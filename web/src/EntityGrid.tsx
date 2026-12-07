@@ -4,13 +4,13 @@ import { Folder, ListMinus, ListPlus, MoreHorizontal, Pencil, Pin, PinOff, Plus,
 import { Entity } from "./api";
 import { Empty } from "./components";
 
-export function EntityCard({ entity, kind, open, actions, disabled, className = "", ...props }: {
-  entity: Entity; kind: "tags" | "collections"; open: (entity: Entity) => void; actions: ReactNode; disabled?: boolean;
+export function EntityCard({ entity, kind, open, actions, disabled, deferCover = false, className = "", ...props }: {
+  entity: Entity; kind: "tags" | "collections"; open: (entity: Entity) => void; actions: ReactNode; disabled?: boolean; deferCover?: boolean;
 } & ComponentPropsWithoutRef<"article">) {
   return <article className={`entity-card ${className}`} {...props}>
     <button className="entity-open" disabled={disabled} draggable={false} onClick={() => open(entity)}>
       <div className="entity-cover">
-        {entity.coverUrl ? <img src={entity.coverUrl} alt="" loading="lazy" draggable={false} /> : kind === "collections" ? <Folder size={35} strokeWidth={1.2} /> : <Tag size={30} strokeWidth={1.2} />}
+        {entity.coverUrl && !deferCover ? <img src={entity.coverUrl} alt="" loading="lazy" decoding="async" draggable={false} /> : kind === "collections" ? <Folder size={35} strokeWidth={1.2} /> : <Tag size={30} strokeWidth={1.2} />}
         {kind === "collections" && (entity.pinned || entity.excludeFromAll) && <div className="collection-status-badges">
           {entity.pinned && <span className="collection-status-badge" role="img" aria-label="已固定到侧栏" title="已固定到侧栏"><Pin size={14} aria-hidden="true" /></span>}
           {entity.excludeFromAll && <span className="collection-status-badge" role="img" aria-label="已从全部素材排除" title="已从全部素材排除"><ListMinus size={14} aria-hidden="true" /></span>}
