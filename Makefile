@@ -1,5 +1,5 @@
 GO := $(shell command -v go 2>/dev/null || echo $(HOME)/.goenv/shims/go)
-.PHONY: build linux release deploy portal rollback releases
+.PHONY: build linux
 
 build:
 	npm --prefix web run build
@@ -9,17 +9,13 @@ linux:
 	npm --prefix web run build
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -o bin/curio-linux-amd64 ./cmd/curio
 
-release:
-	bash deploy/release.sh build
-
+DEPLOY := bash $(HOME)/agent-config/skills/server-operations/scripts/deploy.sh
+.PHONY: deploy rollback portal nginx
 deploy:
-	bash deploy/release.sh deploy
-
-portal:
-	bash deploy/release.sh portal
-
+	$(DEPLOY) deploy
 rollback:
-	bash deploy/release.sh rollback $(COMMIT)
-
-releases:
-	bash deploy/release.sh list
+	$(DEPLOY) rollback
+portal:
+	$(DEPLOY) portal
+nginx:
+	$(DEPLOY) nginx

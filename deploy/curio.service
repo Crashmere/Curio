@@ -4,8 +4,6 @@ After=network.target
 
 [Service]
 Type=simple
-User=curio
-Group=curio
 WorkingDirectory=/opt/curio
 ExecStart=/opt/curio/bin/curio serve --data /opt/curio/data --listen 127.0.0.1:18088 --workers 8 --gpu-slots 4
 Environment=TZ=Asia/Shanghai
@@ -23,12 +21,6 @@ RuntimeDirectoryMode=0700
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
-UMask=0077
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectHome=true
-ProtectSystem=strict
-ReadWritePaths=/opt/curio/data
 Nice=5
 TasksMax=1024
 
