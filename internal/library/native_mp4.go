@@ -14,8 +14,8 @@ import (
 var errNativeMP4Ordinary = errors.New("MP4 does not need layout normalization")
 
 const (
-	nativeMP4MetadataLimit = 16 << 20
-	nativeMP4AtomLimit     = 4096
+	nativeMP4MetadataLimit = 32 << 20
+	nativeMP4AtomLimit     = 65536
 	nativeMP4MinimumMDATs  = 8
 	nativeMP4DepthLimit    = 16
 	nativeMP4SampleLimit   = 1 << 20
@@ -156,7 +156,7 @@ func nativeMP4CheckBoxesAt(data []byte, parent string, depth int) error {
 		case "mdia":
 			allowed = nativeMP4KindAllowed(box.kind, "mdhd", "hdlr", "elng", "minf", "udta", "free", "skip")
 		case "minf":
-			allowed = nativeMP4KindAllowed(box.kind, "vmhd", "smhd", "dinf", "stbl", "free", "skip")
+			allowed = nativeMP4KindAllowed(box.kind, "vmhd", "smhd", "nmhd", "hdlr", "dinf", "stbl", "free", "skip")
 		case "edts":
 			allowed = nativeMP4KindAllowed(box.kind, "elst", "free", "skip")
 		case "dinf":
@@ -169,7 +169,7 @@ func nativeMP4CheckBoxesAt(data []byte, parent string, depth int) error {
 			allowed = nativeMP4KindAllowed(box.kind, "esds", "chan", "btrt", "free")
 		case "stbl":
 			switch box.kind {
-			case "stsd", "stts", "ctts", "stss", "stsz", "stsc", "stco", "co64", "sdtp", "stdp", "sgpd", "sbgp":
+			case "stsd", "stts", "ctts", "cslg", "stss", "stsz", "stsc", "stco", "co64", "sdtp", "stdp", "sgpd", "sbgp":
 			default:
 				allowed = false
 			}
@@ -266,7 +266,7 @@ func readNativeMP4WithMinimum(path string, minimumMDATs int) (*nativeMP4, error)
 				result.moov = data
 				result.moovOffset = offset
 			}
-		case "free", "skip", "wide":
+		case "free", "skip", "wide", "uuid":
 		default:
 			return nil, fmt.Errorf("unsupported top-level MP4 %s", kind)
 		}
