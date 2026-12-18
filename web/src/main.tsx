@@ -219,7 +219,7 @@ function App() {
     const position = galleryAssets.findIndex(item => item.id === viewer.id);
     const candidate = galleryAssets[position + 1];
     const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
-    if (!candidate || candidate.kind !== "image" || document.hidden || !navigator.onLine || connection?.saveData || /(^|-)2g/.test(connection?.effectiveType || "")) return;
+    if (viewer.kind === "video" || !candidate || candidate.kind !== "image" || document.hidden || !navigator.onLine || connection?.saveData || /(^|-)2g/.test(connection?.effectiveType || "")) return;
     const image = new window.Image();
     const timer = setTimeout(() => { image.src = candidate.previewUrl; }, 250);
     const stop = () => { if (document.hidden || !navigator.onLine) { clearTimeout(timer); image.src = ""; } };

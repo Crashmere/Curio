@@ -3,7 +3,7 @@ import { Image as ImageIcon, LoaderCircle, Maximize, Pause, PictureInPicture2, P
 import { base, type Asset } from "./api";
 import { coverFrameTimes } from "./cover-frames";
 import { coverStripResource, CoverFrameRequests, type CoverStrip, type CoverStripFrame, type CoverStripState } from "./cover-strip";
-import { VideoPlayback, type PlaybackRepresentation } from "./video-playback";
+import { VideoPlayback, type PlaybackQualityInfo, type PlaybackRepresentation } from "./video-playback";
 import { canPrefetchMedia, useCompactViewer } from "./viewer-interactions";
 import { CompatibilityPlaybackGlyph, SkipSecondsGlyph } from "./player-icons";
 import { formatDurationClock, PlayerSeekPreview, PlayerTimeEditor, type TimelinePreviewMedia } from "./PlayerTimeline";
@@ -203,6 +203,7 @@ export function VideoPlayer({
   onActivity,
   onControlsHoverChange,
   onPlaybackChange,
+  onRepresentationChange,
   onWaiting,
   onEnded,
   onPrevious,
@@ -219,6 +220,7 @@ export function VideoPlayer({
   onActivity: () => void;
   onControlsHoverChange: (hovered: boolean) => void;
   onPlaybackChange: (playing: boolean) => void;
+  onRepresentationChange?: (representation: PlaybackRepresentation, hasSource: boolean) => void;
   onWaiting: (waiting: boolean) => void;
   onEnded?: () => void;
   onPrevious: () => void;
@@ -252,6 +254,8 @@ export function VideoPlayer({
   const [previewSource, setPreviewSource] = useState<TimelinePreviewMedia["source"]>(undefined);
   const [playbackRepresentation, setPlaybackRepresentation] =
     useState<PlaybackRepresentation>(null);
+  const [hasNativeSource, setHasNativeSource] = useState(false);
+  const [playbackQuality, setPlaybackQuality] = useState<PlaybackQualityInfo | null>(null);
   const [sourceFrameRate, setSourceFrameRate] = useState<number | undefined>(undefined);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
@@ -310,11 +314,13 @@ export function VideoPlayer({
 
   const callbacksRef = useRef({
     onPlaybackChange,
+    onRepresentationChange,
     onEnded,
     onFrame: framePicker?.onChange,
   });
   callbacksRef.current = {
     onPlaybackChange,
+    onRepresentationChange,
     onEnded,
     onFrame: framePicker?.onChange,
   };
@@ -382,13 +388,21 @@ export function VideoPlayer({
     setSourceReady(false);
     setPreviewSource(undefined);
     setPlaybackRepresentation(null);
+    setHasNativeSource(false);
+    setPlaybackQuality(null);
+    callbacksRef.current.onRepresentationChange?.(null, false);
     setSourceFrameRate(undefined);
     lastObservedFrame.current = undefined;
     measuredFrameInterval.current = undefined;
     const source = new VideoPlayback(el, sourceHash, {
       onReady: setSourceReady,
-      onModeChange: setPlaybackRepresentation,
+      onModeChange: (representation) => {
+        setPlaybackRepresentation(representation);
+        callbacksRef.current.onRepresentationChange?.(representation, source.hasSource);
+      },
+      onQualityChange: setPlaybackQuality,
       onDescriptor: (descriptor) => {
+        setHasNativeSource(!!descriptor.source);
         setPreviewSource(descriptor.source ? { ...descriptor.source, duration: descriptor.duration } : undefined);
         if (descriptor.duration && Number.isFinite(descriptor.duration) && descriptor.duration > 0) {
           setDuration(descriptor.duration);
@@ -526,7 +540,9 @@ export function VideoPlayer({
       setErrorMsg(
         (err as DOMException).name === "NotAllowedError"
           ? "点按播放以继续"
-          : "视频加载失败，请重试",
+          : el.error?.code === MediaError.MEDIA_ERR_NETWORK
+            ? "网络连接中断，请重试"
+            : "视频加载失败，请重试",
       );
     }
   }
@@ -661,7 +677,7 @@ export function VideoPlayer({
     rotation: sourceRotation,
     width: asset.width,
     height: asset.height,
-    prefetch: canPrefetchMedia(),
+    prefetch: canPrefetchMedia() && started && playing && !buffering,
   };
 
   return (
@@ -813,7 +829,11 @@ export function VideoPlayer({
         onError={() => {
           if (isMounted.current && videoRef.current?.error) {
             if (playbackRef.current?.handleMediaError()) return;
-            setErrorMsg("视频加载失败，请重试");
+            setErrorMsg(
+              videoRef.current.error.code === MediaError.MEDIA_ERR_NETWORK
+                ? "网络连接中断，请重试"
+                : "视频加载失败，请重试",
+            );
             setResumeOnly(false);
             setBuffering(false);
             setPlaying(false);
@@ -852,7 +872,7 @@ export function VideoPlayer({
           role="status"
           aria-label="兼容模式，当前播放的是转码视频而非原件"
         >
-          兼容模式 · 已转码
+          兼容模式 · {playbackQuality?.levels.find((l) => l.index === playbackQuality.current)?.label || "已转码"}
         </span>
       )}
 
@@ -1122,13 +1142,17 @@ export function VideoPlayer({
             {!framePicker && (
               <button
                 type="button"
-                title="使用兼容模式播放（转码）"
-                aria-label="使用兼容模式播放"
+                className={playbackRepresentation === "compatibility" ? "is-active" : undefined}
+                title={playbackRepresentation === "compatibility" ? "切回原件播放" : "使用兼容模式播放（转码）"}
+                aria-label={playbackRepresentation === "compatibility" ? "切回原件播放" : "使用兼容模式播放"}
                 data-player-compatibility
-                hidden={playbackRepresentation !== "source"}
+                hidden={!playbackRepresentation || (playbackRepresentation === "compatibility" && !hasNativeSource)}
                 disabled={locked || !sourceReady}
                 onClick={() => {
-                  if (playbackRef.current?.useCompatibility(true)) {
+                  const switched = playbackRepresentation === "compatibility"
+                    ? playbackRef.current?.useSource(true)
+                    : playbackRef.current?.useCompatibility(true);
+                  if (switched) {
                     setErrorMsg("");
                     setBuffering(true);
                   } else void startPlayback();
@@ -1137,6 +1161,28 @@ export function VideoPlayer({
                 <CompatibilityPlaybackGlyph />
               </button>
             )}
+            {!framePicker && playbackRepresentation === "compatibility" && playbackQuality && playbackQuality.levels.length > 1 && (() => {
+              const activeLevel = playbackQuality.levels.find((l) => l.index === playbackQuality.current);
+              const label = playbackQuality.auto ? "自动" : activeLevel?.label || "自动";
+              const detail = playbackQuality.auto && activeLevel ? `自动（${activeLevel.label}）` : label;
+              return (
+                <button
+                  type="button"
+                  className="player-quality"
+                  aria-label={`清晰度 ${detail}`}
+                  title={`清晰度：${detail}，点击切换`}
+                  disabled={locked}
+                  onClick={() => {
+                    const order = [-1, ...playbackQuality.levels.map((l) => l.index)];
+                    const currentChoice = playbackQuality.auto ? -1 : playbackQuality.current;
+                    const next = order[(order.indexOf(currentChoice) + 1) % order.length];
+                    playbackRef.current?.setQuality(next);
+                  }}
+                >
+                  <span key={`${playbackQuality.auto}-${playbackQuality.current}`} className="player-state-icon">{label}</span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               className="player-speed"

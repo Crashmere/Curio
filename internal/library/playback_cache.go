@@ -13,13 +13,14 @@ import (
 )
 
 const (
-	playbackSegmentSeconds = 2.0
-	playbackCacheLimit     = int64(256 << 20)
-	playbackSegmentLimit   = int64(8 << 20)
-	playbackReservation    = 2 * playbackSegmentLimit
-	playbackCacheTTL       = 20 * time.Minute
-	playbackDeadline       = 75 * time.Second
-	playbackRecipe         = "h264-ts-sdr-v3"
+	playbackSegmentSeconds      = 4.0
+	playbackShortSegmentSeconds = 2.0
+	playbackCacheLimit          = int64(256 << 20)
+	playbackSegmentLimit        = int64(8 << 20)
+	playbackReservation         = 2 * playbackSegmentLimit
+	playbackCacheTTL            = 20 * time.Minute
+	playbackDeadline            = 75 * time.Second
+	playbackRecipe              = "h264-ts-sdr-v4"
 )
 
 var errPlaybackClosed = errors.New("视频播放暂不可用")
@@ -39,6 +40,7 @@ type playbackJob struct {
 	hash     string
 	frame    bool
 	strip    bool
+	prefetch bool
 	cancel   context.CancelFunc
 	done     chan struct{}
 	waiters  int
@@ -107,7 +109,7 @@ func (l *Library) StartPlayback(parent context.Context) error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	p := &playbackCache{ctx: ctx, cancel: cancel, scratch: scratch, entries: map[string]*playbackEntry{}, specs: map[string]playbackSpecEntry{}, jobs: map[string]*playbackJob{}, slots: make(chan struct{}, 2), stripSlots: make(chan struct{}, 1)}
+	p := &playbackCache{ctx: ctx, cancel: cancel, scratch: scratch, entries: map[string]*playbackEntry{}, specs: map[string]playbackSpecEntry{}, jobs: map[string]*playbackJob{}, slots: make(chan struct{}, 3), stripSlots: make(chan struct{}, 1)}
 	l.runtimeCtx = ctx
 	l.playback = p
 	p.running.Add(1)
@@ -274,6 +276,26 @@ func (p *playbackCache) newJobLocked(key, hash string, reserve int64, deadline t
 	}
 	ctx, cancel := context.WithTimeout(p.ctx, deadline)
 	job := &playbackJob{hash: hash, frame: frame, cancel: cancel, done: make(chan struct{}), waiters: 1, reserve: reserve}
+	p.jobs[key] = job
+	p.running.Add(1)
+	return ctx, job, nil
+}
+
+func (p *playbackCache) newPrefetchJobLocked(key, hash string, reserve int64, deadline time.Duration) (context.Context, *playbackJob, error) {
+	if p.closed || p.ctx.Err() != nil {
+		return nil, nil, errPlaybackClosed
+	}
+	ordinary := 0
+	for _, job := range p.jobs {
+		if !job.frame {
+			ordinary++
+		}
+	}
+	if ordinary >= 4 || !p.reserveLocked(reserve) {
+		return nil, nil, errPlaybackBusy
+	}
+	ctx, cancel := context.WithTimeout(p.ctx, deadline)
+	job := &playbackJob{hash: hash, prefetch: true, cancel: cancel, done: make(chan struct{}), waiters: 0, reserve: reserve}
 	p.jobs[key] = job
 	p.running.Add(1)
 	return ctx, job, nil

@@ -80,14 +80,17 @@ func (l *Library) probePlaybackHDRPeak(ctx context.Context, path, transfer strin
 	return playbackHDRSignalPeak(transfer, raw.Frames[0].SideData)
 }
 
-func playbackHDRFilters(spec *playbackSpec) []string {
+func playbackHDRFilters(spec *playbackSpec, maxDim int) []string {
 	peak := spec.hdrPeak
 	if peak <= 0 || math.IsNaN(peak) || math.IsInf(peak, 0) {
 		peak = playbackHDRDefaultPeak(spec.transfer)
 	}
+	if maxDim <= 0 {
+		maxDim = 1920
+	}
 	// Keep conversion and resize separate: zimg otherwise downsizes HDR samples
 	// before linearization. Resizing here bounds the later float tone mapper.
-	const fit = "min(1,1920/max(iw,ih))"
+	fit := "min(1," + strconv.Itoa(maxDim) + "/max(iw,ih))"
 	scale := "zscale=w='max(2,trunc(round(iw*" + fit + ")/2)*2)'" +
 		":h='max(2,trunc(round(ih*" + fit + ")/2)*2)'"
 	return []string{

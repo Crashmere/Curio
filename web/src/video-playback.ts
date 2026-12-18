@@ -3,11 +3,31 @@ import { api as requestJson, type PlaybackDescriptor } from "./api";
 
 type PlaybackMode = "source" | "native-hls" | "mse-hls" | "switching";
 export type PlaybackRepresentation = "source" | "compatibility" | null;
+export type PlaybackQualityLevel = { index: number; height: number; label: string };
+export type PlaybackQualityInfo = {
+  levels: PlaybackQualityLevel[];
+  current: number;
+  auto: boolean;
+};
 
 const failedNativeSources = new Set<string>();
-const NATIVE_STARTUP_TIMEOUT = 5000;
+let rememberedBandwidthEstimate: number | undefined;
 
-type StartupProbe = { intent: "play" | "frame"; elapsed: number; at?: number };
+const NATIVE_STARTUP_IDLE_TIMEOUT = 8_000;
+const NATIVE_STARTUP_NETWORK_IDLE_TIMEOUT = 5_000;
+const NATIVE_STARTUP_MAX_TIMEOUT = 25_000;
+const SOURCE_CLOCK_STALL_TIMEOUT = 4_000;
+const PAUSED_HLS_BUFFER_TARGET = 16;
+const PAUSED_HLS_LOAD_MAX_MS = 20_000;
+
+type StartupProbe = {
+  intent: "play" | "frame";
+  elapsed: number;
+  idleElapsed: number;
+  networkIdleElapsed: number;
+  lastBufferedEnd: number;
+  at?: number;
+};
 
 type NativeMediaDiagnostics = HTMLVideoElement & {
   webkitAudioDecodedByteCount?: number;
@@ -19,6 +39,7 @@ interface PlaybackCallbacks {
   onReady: (ready: boolean) => void;
   onModeChange: (representation: PlaybackRepresentation) => void;
   onDescriptor: (descriptor: PlaybackDescriptor) => void;
+  onQualityChange?: (quality: PlaybackQualityInfo | null) => void;
   onSwitch: (time: number) => void;
   onError: (message: string, resumeOnly?: boolean) => void;
 }
@@ -46,6 +67,8 @@ export class VideoPlayback {
   private nativeFrameReady = false;
   private startupProbe?: StartupProbe;
   private resumeFrameStartup = false;
+  private pausedHlsActive = false;
+  private pausedHlsTimer?: ReturnType<typeof setTimeout>;
   private diagnosticEvents: { event: string; at: number; time: number; paused: boolean; ready: number }[] = [];
   private readonly diagnosticStart = performance.now();
   private readonly observedEvents = ["play", "playing", "pause", "waiting", "stalled", "seeking", "seeked", "loadedmetadata", "loadeddata", "emptied", "error"];
@@ -61,9 +84,16 @@ export class VideoPlayback {
     video.addEventListener("loadedmetadata", this.restorePosition);
     video.addEventListener("timeupdate", this.checkSourceAudio);
     video.addEventListener("seeking", this.resetAudioCheck);
+    video.addEventListener("progress", this.observeNativeProgress);
     for (const event of this.observedEvents) video.addEventListener(event, this.observeMedia);
     document.addEventListener("visibilitychange", this.observeVisibility);
   }
+
+  private observeNativeProgress = (): void => {
+    if (this.mode !== "source" || !this.startupProbe) return;
+    this.startupProbe.idleElapsed = 0;
+    this.startupProbe.networkIdleElapsed = 0;
+  };
 
   private observeMedia = (event: Event): void => {
     this.recordEvent(event.type);
@@ -75,6 +105,12 @@ export class VideoPlayback {
       this.startProgressCheck();
     }
     else if (event.type === "pause" && this.video.paused) this.paused();
+    else if (event.type === "loadedmetadata") {
+      if (this.startupProbe) {
+        this.startupProbe.idleElapsed = 0;
+        this.startupProbe.networkIdleElapsed = 0;
+      }
+    }
     else if (event.type === "loadeddata" || event.type === "seeked") this.finishStartupCheck();
     else if (event.type === "error") this.stopProgressCheck();
     else if (["seeking", "waiting", "emptied"].includes(event.type)) this.progressProbe = undefined;
@@ -82,6 +118,26 @@ export class VideoPlayback {
 
   private foregroundAvailable(): boolean {
     return !document.hidden || document.pictureInPictureElement === this.video;
+  }
+
+  private maxBufferedEnd(): number {
+    const buffered = this.video.buffered;
+    let maxEnd = 0;
+    for (let index = 0; index < buffered.length; index++) {
+      maxEnd = Math.max(maxEnd, buffered.end(index));
+    }
+    return maxEnd;
+  }
+
+  private bufferedAhead(): number {
+    const time = this.video.currentTime;
+    const buffered = this.video.buffered;
+    for (let index = 0; index < buffered.length; index++) {
+      if (buffered.start(index) <= time + 0.25 && buffered.end(index) >= time) {
+        return Math.max(0, buffered.end(index) - time);
+      }
+    }
+    return 0;
   }
 
   private observeVisibility = (): void => {
@@ -100,7 +156,14 @@ export class VideoPlayback {
   private startStartupCheck(intent: StartupProbe["intent"]): void {
     if (this.disposed || this.mode !== "source" || this.nativeFrameReady || this.descriptor?.fallbackError) return;
     if (this.startupProbe?.intent !== intent) {
-      this.startupProbe = { intent, elapsed: 0, at: this.foregroundAvailable() ? performance.now() : undefined };
+      this.startupProbe = {
+        intent,
+        elapsed: 0,
+        idleElapsed: 0,
+        networkIdleElapsed: 0,
+        lastBufferedEnd: this.maxBufferedEnd(),
+        at: this.foregroundAvailable() ? performance.now() : undefined,
+      };
     }
     this.startProgressCheck();
   }
@@ -128,6 +191,30 @@ export class VideoPlayback {
     this.resumeFrameStartup = false;
   }
 
+  private clearPausedHlsLoad(): void {
+    clearTimeout(this.pausedHlsTimer);
+    this.pausedHlsTimer = undefined;
+    this.pausedHlsActive = false;
+  }
+
+  private stopPausedHlsLoad(): void {
+    this.clearPausedHlsLoad();
+    if (this.video.paused && !this.video.seeking) {
+      this.hls?.stopLoad();
+    }
+  }
+
+  private maybeStopPausedHlsLoad(): void {
+    if (!this.pausedHlsActive || !this.hls) return;
+    if (!this.video.paused || this.video.seeking) {
+      this.clearPausedHlsLoad();
+      return;
+    }
+    if (this.video.ended || this.bufferedAhead() >= PAUSED_HLS_BUFFER_TARGET) {
+      this.stopPausedHlsLoad();
+    }
+  }
+
   private checkSourceProgress = (): void => {
     if (this.disposed || this.mode !== "source" || (!this.wantsPlayback && !this.startupProbe) || this.suspended) {
       this.stopProgressCheck();
@@ -140,10 +227,29 @@ export class VideoPlayback {
       if (!this.foregroundAvailable() || (probe.intent === "play" && (video.paused || video.playbackRate <= 0))) {
         probe.at = undefined;
       } else {
-        if (probe.at !== undefined) probe.elapsed += now - probe.at;
+        const dt = probe.at !== undefined ? Math.max(0, now - probe.at) : 0;
         probe.at = now;
-        if (probe.elapsed >= NATIVE_STARTUP_TIMEOUT) {
-          this.fallbackSource("source-startup-stalled");
+        probe.elapsed += dt;
+        const bufferedEnd = this.maxBufferedEnd();
+        if (bufferedEnd > probe.lastBufferedEnd + 0.01) {
+          probe.lastBufferedEnd = bufferedEnd;
+          probe.idleElapsed = 0;
+          probe.networkIdleElapsed = 0;
+        } else {
+          probe.idleElapsed += dt;
+        }
+        if (video.networkState === HTMLMediaElement.NETWORK_IDLE && video.readyState < 2) {
+          probe.networkIdleElapsed += dt;
+        } else {
+          probe.networkIdleElapsed = 0;
+        }
+        if (
+          probe.networkIdleElapsed >= NATIVE_STARTUP_NETWORK_IDLE_TIMEOUT ||
+          probe.idleElapsed >= NATIVE_STARTUP_IDLE_TIMEOUT ||
+          probe.elapsed >= NATIVE_STARTUP_MAX_TIMEOUT
+        ) {
+          // A startup timeout on a slow network is not proof that the browser cannot decode the file.
+          this.fallbackSource("source-startup-stalled", false);
           return;
         }
       }
@@ -166,18 +272,19 @@ export class VideoPlayback {
       this.progressProbe = { time, at: now };
       return;
     }
-    if (now - this.progressProbe.at < 3000) return;
-    this.fallbackSource("source-clock-stalled");
+    if (now - this.progressProbe.at < SOURCE_CLOCK_STALL_TIMEOUT) return;
+    this.fallbackSource("source-clock-stalled", true);
   };
 
-  private fallbackSource(event: "source-startup-stalled" | "source-clock-stalled"): void {
+  private rememberFailedNative(url?: string): void {
+    if (!url) return;
+    failedNativeSources.add(url);
+    if (failedNativeSources.size > 32) failedNativeSources.delete(failedNativeSources.values().next().value!);
+  }
+
+  private fallbackSource(event: "source-startup-stalled" | "source-clock-stalled", permanent: boolean): void {
     this.recordEvent(event);
-    const source = this.descriptor?.source?.url;
-    if (source) {
-      failedNativeSources.add(source);
-      if (failedNativeSources.size > 32) failedNativeSources.delete(failedNativeSources.values().next().value!);
-    }
-    this.useCompatibility();
+    this.useCompatibility(false, permanent);
   }
 
   private recordEvent(event: string): void {
@@ -191,15 +298,52 @@ export class VideoPlayback {
     if (this.diagnosticEvents.length > 30) this.diagnosticEvents.shift();
   }
 
+  private emitQuality(hls: Hls): void {
+    if (this.disposed || this.hls !== hls) return;
+    const seen = new Set<number>();
+    const levels: PlaybackQualityLevel[] = [];
+    hls.levels.forEach((level, index) => {
+      const shortEdge = level.width && level.height
+        ? Math.min(level.width, level.height)
+        : level.height || 0;
+      if (!shortEdge || seen.has(shortEdge)) return;
+      seen.add(shortEdge);
+      levels.push({ index, height: shortEdge, label: `${shortEdge}p` });
+    });
+    levels.sort((a, b) => b.height - a.height);
+    if (levels.length === 0) {
+      this.callbacks.onQualityChange?.(null);
+      return;
+    }
+    this.callbacks.onQualityChange?.({
+      levels,
+      current: hls.currentLevel,
+      auto: hls.autoLevelEnabled,
+    });
+  }
+
   getDiagnostics() {
     const video = this.video;
+    const hls = this.hls;
+    const bw = hls?.bandwidthEstimate ?? rememberedBandwidthEstimate;
     return {
       mode: this.mode,
       ready: this.ready,
       wantsPlayback: this.wantsPlayback,
       suspended: this.suspended,
       nativeSource: this.descriptor?.source?.url,
-      startup: this.startupProbe ? { intent: this.startupProbe.intent, elapsedMs: Math.round(this.startupProbe.elapsed) } : null,
+      startup: this.startupProbe ? {
+        intent: this.startupProbe.intent,
+        elapsedMs: Math.round(this.startupProbe.elapsed),
+        idleMs: Math.round(this.startupProbe.idleElapsed),
+        networkIdleMs: Math.round(this.startupProbe.networkIdleElapsed),
+      } : null,
+      hls: hls ? {
+        level: hls.currentLevel,
+        auto: hls.autoLevelEnabled,
+        levels: hls.levels.map((level) => `${level.width}x${level.height}@${Math.round(level.bitrate / 1000)}k`),
+        bandwidthMbps: Number.isFinite(bw) && bw ? Number((bw / 1_000_000).toFixed(2)) : null,
+      } : null,
       changingSource: this.changingSource,
       time: video.currentTime,
       targetTime: this.targetTime,
@@ -219,6 +363,10 @@ export class VideoPlayback {
 
   get changingSource(): boolean {
     return this.switching;
+  }
+
+  get hasSource(): boolean {
+    return !!this.descriptor?.source;
   }
 
   get duration(): number {
@@ -270,6 +418,7 @@ export class VideoPlayback {
       this.mode = "native-hls";
       this.video.src = url;
       this.callbacks.onModeChange("compatibility");
+      this.callbacks.onQualityChange?.(null);
       return;
     }
     const { default: Hls } = await import("hls.js").catch(() => {
@@ -279,13 +428,16 @@ export class VideoPlayback {
     if (!Hls.isSupported()) throw new Error("浏览器不支持分段视频播放，可下载原件查看");
     const hls = new Hls({
       autoStartLoad: false,
-      startFragPrefetch: false,
+      startFragPrefetch: true,
       testBandwidth: false,
       lowLatencyMode: false,
-      maxBufferLength: 8,
-      maxMaxBufferLength: 12,
-      backBufferLength: 8,
-      maxBufferSize: 16 * 1024 * 1024,
+      abrEwmaDefaultEstimate: rememberedBandwidthEstimate ?? 2_200_000,
+      abrBandWidthFactor: 0.85,
+      abrBandWidthUpFactor: 0.7,
+      maxBufferLength: 24,
+      maxMaxBufferLength: 60,
+      backBufferLength: 16,
+      maxBufferSize: 48 * 1024 * 1024,
       fragLoadPolicy: {
         default: {
           ...Hls.DefaultConfig.fragLoadPolicy.default,
@@ -297,9 +449,18 @@ export class VideoPlayback {
     this.hls = hls;
     this.mode = "mse-hls";
     this.callbacks.onModeChange("compatibility");
+    hls.on(Hls.Events.MANIFEST_PARSED, () => this.emitQuality(hls));
+    hls.on(Hls.Events.LEVEL_SWITCHED, () => this.emitQuality(hls));
+    hls.on(Hls.Events.FRAG_LOADED, () => {
+      if (Number.isFinite(hls.bandwidthEstimate) && hls.bandwidthEstimate >= 300_000) {
+        rememberedBandwidthEstimate = hls.bandwidthEstimate;
+      }
+    });
+    hls.on(Hls.Events.FRAG_BUFFERED, () => this.maybeStopPausedHlsLoad());
     hls.on(Hls.Events.ERROR, (_event, error) => {
       if (this.disposed || this.hls !== hls || !error.fatal) return;
       hls.stopLoad();
+      this.clearPausedHlsLoad();
       this.callbacks.onError(
         error.response?.code === 401
           ? "设备授权已失效，请返回门户重新登录"
@@ -313,8 +474,16 @@ export class VideoPlayback {
     hls.loadSource(url);
   }
 
+  setQuality(levelIndex: number): void {
+    const hls = this.hls;
+    if (this.disposed || !hls) return;
+    hls.currentLevel = levelIndex;
+    this.emitQuality(hls);
+  }
+
   play(): Promise<void> {
     if (!this.ready) return Promise.reject(new Error("视频正在准备，请稍后重试"));
+    this.clearPausedHlsLoad();
     this.wantsPlayback = true;
     this.suspended = false;
     this.targetTime = this.video.ended ? 0 : this.video.currentTime || this.targetTime;
@@ -350,6 +519,7 @@ export class VideoPlayback {
 
   played(): boolean {
     if (this.disposed || !this.ready || this.video.paused) return false;
+    this.clearPausedHlsLoad();
     this.startProgressCheck();
     if (this.wantsPlayback) return true;
     this.wantsPlayback = true;
@@ -371,6 +541,7 @@ export class VideoPlayback {
 
   loadFrame(time = this.targetTime): void {
     this.stopProgressCheck();
+    this.clearPausedHlsLoad();
     this.wantsPlayback = false;
     this.suspended = false;
     this.targetTime = Math.max(0, time);
@@ -401,14 +572,29 @@ export class VideoPlayback {
       this.progressPlaybackStarted = false;
     }
     this.wantsPlayback = false;
-    if (!this.video.seeking) this.hls?.stopLoad();
+    if (!this.hls || this.video.seeking) return;
+    this.clearPausedHlsLoad();
+    if (this.video.ended || this.bufferedAhead() >= PAUSED_HLS_BUFFER_TARGET) {
+      this.hls.stopLoad();
+      return;
+    }
+    // Keep buffering briefly while paused so slow links can build a cushion.
+    this.pausedHlsActive = true;
+    this.pausedHlsTimer = setTimeout(() => this.stopPausedHlsLoad(), PAUSED_HLS_LOAD_MAX_MS);
   }
 
   suspend(forBackground = false): void {
     const frameStartup = forBackground && this.startupProbe?.intent === "frame" ? this.startupProbe : undefined;
     this.stopProgressCheck();
+    this.clearPausedHlsLoad();
     if (frameStartup) {
-      this.startupProbe = { intent: "frame", elapsed: 0 };
+      this.startupProbe = {
+        intent: "frame",
+        elapsed: 0,
+        idleElapsed: 0,
+        networkIdleElapsed: 0,
+        lastBufferedEnd: this.maxBufferedEnd(),
+      };
       this.resumeFrameStartup = true;
     }
     this.suspended = true;
@@ -419,6 +605,7 @@ export class VideoPlayback {
   }
 
   seeking(): void {
+    this.clearPausedHlsLoad();
     this.targetTime = this.video.currentTime;
     if (!this.hls || this.changingSource) return;
     const buffered = this.video.buffered;
@@ -434,14 +621,20 @@ export class VideoPlayback {
   settled(): void {
     this.switching = false;
     this.finishStartupCheck();
-    if (this.video.paused && !this.video.seeking) this.hls?.stopLoad();
+    if (this.video.paused && !this.video.seeking && !this.pausedHlsActive) this.hls?.stopLoad();
   }
 
   handleMediaError(): boolean {
-    return this.useCompatibility();
+    if (this.mode !== "source") return false;
+    const code = this.video.error?.code;
+    // Do not force transcoding or blacklist a native file on transient network disconnects.
+    if (code === MediaError.MEDIA_ERR_ABORTED || code === MediaError.MEDIA_ERR_NETWORK) {
+      return false;
+    }
+    return this.useCompatibility(false, true);
   }
 
-  useCompatibility(resume = false): boolean {
+  useCompatibility(resume = false, permanent = false): boolean {
     if (resume && (this.mode === "source" || this.mode === "switching")) {
       this.wantsPlayback = true;
       this.suspended = false;
@@ -449,6 +642,7 @@ export class VideoPlayback {
     if (this.mode === "switching") return true;
     if (this.mode !== "source" || !this.descriptor) return false;
     this.failedSourceUrl = this.descriptor.source?.url;
+    if (permanent) this.rememberFailedNative(this.failedSourceUrl);
     this.targetTime = this.video.currentTime || this.targetTime;
     this.rate = this.video.playbackRate;
     this.switching = true;
@@ -481,6 +675,48 @@ export class VideoPlayback {
     return true;
   }
 
+  useSource(resume = false): boolean {
+    if (this.mode === "switching") return true;
+    const source = this.descriptor?.source;
+    if ((this.mode !== "native-hls" && this.mode !== "mse-hls") || !source) return false;
+    if (resume) {
+      this.wantsPlayback = true;
+      this.suspended = false;
+    }
+    failedNativeSources.delete(source.url);
+    this.failedSourceUrl = undefined;
+    this.targetTime = this.video.currentTime || this.targetTime;
+    this.rate = this.video.playbackRate;
+    this.switching = true;
+    this.recordEvent("request-source");
+    this.mode = "switching";
+    this.callbacks.onSwitch(this.targetTime);
+    this.resetMedia();
+    if (this.disposed) return true;
+    this.mode = "source";
+    this.video.src = source.url;
+    this.callbacks.onModeChange("source");
+    this.ready = true;
+    this.callbacks.onReady(true);
+    if (this.suspended) return true;
+    this.startStartupCheck(this.wantsPlayback ? "play" : "frame");
+    this.startLoading();
+    if (this.wantsPlayback) {
+      this.startProgressCheck();
+      void this.playMedia().catch((error: DOMException) => {
+        if (this.disposed || error.name === "AbortError") return;
+        if (error.name !== "NotAllowedError" && this.handleMediaError()) return;
+        this.callbacks.onError(
+          error.name === "NotAllowedError"
+            ? "点按播放以继续"
+            : "视频加载失败，请重试",
+          error.name === "NotAllowedError",
+        );
+      });
+    }
+    return true;
+  }
+
   async retry(): Promise<void> {
     this.targetTime = this.video.currentTime || this.targetTime;
     this.rate = this.video.playbackRate;
@@ -509,14 +745,14 @@ export class VideoPlayback {
       return;
     }
     this.silentAudioStart ??= time;
-    if (time - this.silentAudioStart >= 0.75) this.handleMediaError();
+    if (time - this.silentAudioStart >= 0.75) this.useCompatibility(false, true);
   };
 
   private restorePosition = (): void => {
     if (this.disposed) return;
     // A supported container can silently play only audio when its video codec is unavailable.
     if (this.mode === "source" && this.video.videoWidth === 0) {
-      this.handleMediaError();
+      this.useCompatibility(false, true);
       return;
     }
     this.video.playbackRate = this.rate;
@@ -531,6 +767,7 @@ export class VideoPlayback {
 
   private resetMedia(): void {
     this.stopProgressCheck();
+    this.clearPausedHlsLoad();
     this.sourceGeneration += 1;
     this.nativeFrameReady = false;
     this.resetAudioCheck();
@@ -539,6 +776,7 @@ export class VideoPlayback {
     if (!this.disposed) {
       this.callbacks.onReady(false);
       this.callbacks.onModeChange(null);
+      this.callbacks.onQualityChange?.(null);
     }
     this.hls?.destroy();
     this.hls = undefined;
@@ -553,6 +791,7 @@ export class VideoPlayback {
     this.video.removeEventListener("loadedmetadata", this.restorePosition);
     this.video.removeEventListener("timeupdate", this.checkSourceAudio);
     this.video.removeEventListener("seeking", this.resetAudioCheck);
+    this.video.removeEventListener("progress", this.observeNativeProgress);
     for (const event of this.observedEvents) this.video.removeEventListener(event, this.observeMedia);
     document.removeEventListener("visibilitychange", this.observeVisibility);
     this.resetMedia();

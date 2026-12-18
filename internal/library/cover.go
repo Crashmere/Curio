@@ -340,8 +340,7 @@ func alphaDecoder(spec *playbackSpec) []string {
 	return nil
 }
 func coverHDRFilters(spec *playbackSpec, dimension int) []string {
-	filters := playbackHDRFilters(spec)
-	return strings.Split(strings.ReplaceAll(strings.Join(filters, ","), "1920", strconv.Itoa(dimension)), ",")
+	return playbackHDRFilters(spec, dimension)
 }
 func (l *Library) runVideoSampleCommand(ctx context.Context, args []string, gpu, software bool) (string, error) {
 	if software {

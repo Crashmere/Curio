@@ -5,6 +5,7 @@ import { ScreenshotEditor } from "./Games";
 import { Dialog, isTextInput, kindNames, stateNames } from "./components";
 import { EntityPicker } from "./EntityPicker";
 import { ExactCoverPreview, FrameTimelineStrip, type FramePlayheadState, PLAYER_SKIP_SECONDS, VideoPlayer } from "./VideoPlayer";
+import type { PlaybackRepresentation } from "./video-playback";
 import { CompatibilityPlaybackGlyph } from "./player-icons";
 import { acquireCoverStrip, coverStripResource, useCoverStrip } from "./cover-strip";
 import { ImageViewer } from "./ImageViewer";
@@ -59,6 +60,7 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
   const [details, setDetails] = useState(!compact);
   const [playing, setPlaying] = useState(false);
   const [waiting, setWaiting] = useState(false);
+  const [videoRep, setVideoRep] = useState<{ mode: PlaybackRepresentation; hasSource: boolean }>({ mode: null, hasSource: false });
   const [edit, setEdit] = useState(false);
   const [busy, setBusy] = useState(false);
   const [tank, setTank] = useState(false);
@@ -76,7 +78,8 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
   const stripResource = coverStripResource(asset);
   const stripState = useCoverStrip(stripResource, coverPicker && isPresent);
   useEffect(() => {
-    if (!stripResource || !isPresent) return;
+    // Only warm the cover atlas once video playback is steady, never during startup or rebuffering.
+    if (!stripResource || !isPresent || coverPicker || !playing || waiting) return;
     const connection = (navigator as Navigator & { connection?: {
       saveData?: boolean; effectiveType?: string; downlink?: number;
       addEventListener?: EventTarget["addEventListener"]; removeEventListener?: EventTarget["removeEventListener"];
@@ -85,7 +88,7 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
     const controller = new AbortController();
     const timer = setTimeout(() => {
       if (canPrefetchMedia()) void acquireCoverStrip(stripResource, controller.signal).then((loaded) => loaded.release(), () => {});
-    }, 400);
+    }, 1500);
     const stopUnavailable = () => { if (!canPrefetchMedia()) controller.abort(); };
     document.addEventListener("visibilitychange", stopUnavailable);
     window.addEventListener("offline", stopUnavailable);
@@ -97,7 +100,7 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
       window.removeEventListener("offline", stopUnavailable);
       connection?.removeEventListener?.("change", stopUnavailable);
     };
-  }, [stripResource, isPresent]);
+  }, [stripResource, isPresent, coverPicker, playing, waiting]);
   const copyController = useRef<AbortController | null>(null);
   const controls = useViewerControls(playing && isPresent, details || waiting || edit || tank || screenshotEdit || coverPicker || containerCoverMenu || more || diagnostics || hovered);
   const format = (asset.format || asset.name.split(".").pop() || "").toLowerCase();
@@ -105,7 +108,7 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
   const canCopyOriginal = asset.kind === "image" && /^(jpe?g|png|webp|avif|gif|bmp|ico|apng)$/.test(format) && asset.mime !== "image/svg+xml" && !!asset.originalUrl
     && asset.size <= originalCopyBytes && asset.width > 0 && asset.height > 0 && asset.width * asset.height <= originalCopyPixels;
   useEffect(() => { setCopying(false); return () => { copyController.current?.abort(); copyController.current = null; }; }, [asset.id, isPresent]);
-  useEffect(() => { setEdit(false); setTank(false); setScreenshotEdit(false); setCoverPicker(false); setCoverInitialTime(0); setContainerCoverMenu(false); setMore(false); setDiagnostics(false); setPlaying(false); setWaiting(false); controls.reveal(); }, [asset.id]);
+  useEffect(() => { setEdit(false); setTank(false); setScreenshotEdit(false); setCoverPicker(false); setCoverInitialTime(0); setContainerCoverMenu(false); setMore(false); setDiagnostics(false); setPlaying(false); setWaiting(false); setVideoRep({ mode: null, hasSource: false }); controls.reveal(); }, [asset.id]);
   useEffect(() => { if (!gameMedia) setScreenshotEdit(false); }, [gameMedia]);
   useEffect(() => { if (compact) setDetails(false); }, [compact]);
   const keyboard = useEffectEvent((event: KeyboardEvent) => {
@@ -233,7 +236,7 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
       <button className="viewer-menu-dismiss" aria-label="关闭视频选项" onClick={() => setMore(false)} />
       <div className="viewer-video-menu compact-action-menu" role="menu">
         <button role="menuitem" disabled={asset.status !== "ready"} onClick={openCoverPicker}><Film size={16} />选择视频封面</button>
-        <button role="menuitem" onClick={() => { stage.current?.querySelector<HTMLButtonElement>("[data-player-compatibility]")?.click(); setMore(false); }}><CompatibilityPlaybackGlyph size={16} />使用兼容模式播放</button>
+        {(videoRep.mode === "source" || (videoRep.mode === "compatibility" && videoRep.hasSource)) && <button role="menuitem" onClick={() => { stage.current?.querySelector<HTMLButtonElement>("[data-player-compatibility]")?.click(); setMore(false); }}><CompatibilityPlaybackGlyph size={16} />{videoRep.mode === "compatibility" ? "切回原件播放" : "使用兼容模式播放"}</button>}
         <button role="menuitem" onClick={() => { setDiagnostics(true); setMore(false); }}><Info size={16} />播放诊断</button>
       </div>
     </>}</MotionPresence>
@@ -252,7 +255,7 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
     </section>}
     <div className={`viewer-body ${details ? "with-details" : ""}`}>
       <div className="viewer-canvas" ref={stage} data-direction={direction < 0 ? "previous" : direction > 0 ? "next" : undefined}>
-        {image ? <ImageViewer key={asset.id} asset={asset} previous={previous} next={next} close={close} toggleChrome={controls.toggle} trackpadSwipe={trackpadSwipe} gesturesDisabled={stageGesturesDisabled} /> : <div className="media-stage dark" key={asset.id}><VideoPlayer key={asset.id} asset={asset} locked={savingCover || edit || screenshotEdit} chromeHidden={controls.hidden} onActivity={controls.reveal} onToggleChrome={controls.toggle} onPrevious={() => previous?.()} onNext={() => next?.()} onClose={close} onPlaybackChange={setPlaying} onWaiting={setWaiting} onControlsHoverChange={setHovered} diagnosticsOpen={diagnostics} onCloseDiagnostics={() => setDiagnostics(false)} framePicker={coverPicker ? { initialTime: coverInitialTime, onChange: setFrame } : undefined} />{coverPicker && frame.ready && frame.duration > 0 && <ExactCoverPreview asset={asset} time={frame.time} strip={stripState.strip} />}</div>}
+        {image ? <ImageViewer key={asset.id} asset={asset} previous={previous} next={next} close={close} toggleChrome={controls.toggle} trackpadSwipe={trackpadSwipe} gesturesDisabled={stageGesturesDisabled} /> : <div className="media-stage dark" key={asset.id}><VideoPlayer key={asset.id} asset={asset} locked={savingCover || edit || screenshotEdit} chromeHidden={controls.hidden} onActivity={controls.reveal} onToggleChrome={controls.toggle} onPrevious={() => previous?.()} onNext={() => next?.()} onClose={close} onPlaybackChange={setPlaying} onRepresentationChange={(mode, hasSource) => setVideoRep({ mode, hasSource })} onWaiting={setWaiting} onControlsHoverChange={setHovered} diagnosticsOpen={diagnostics} onCloseDiagnostics={() => setDiagnostics(false)} framePicker={coverPicker ? { initialTime: coverInitialTime, onChange: setFrame } : undefined} />{coverPicker && frame.ready && frame.duration > 0 && <ExactCoverPreview asset={asset} time={frame.time} strip={stripState.strip} />}</div>}
         {!coverPicker && previous && <button className="viewer-step previous" aria-label="上一项" onClick={previous}><ChevronLeft size={23} /></button>}{!coverPicker && next && <button className="viewer-step next" aria-label="下一项" onClick={next}><ChevronRight size={23} /></button>}
       </div>
       <MotionPresence key={`${asset.id}:details-backdrop`} present={details && compact && isPresent} variant="shade">{details && compact && <button className="viewer-details-backdrop" aria-label="收起素材信息" onClick={() => setDetails(false)} />}</MotionPresence>

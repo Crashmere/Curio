@@ -122,6 +122,8 @@ func (l *Library) Handler(frontend fs.FS) http.Handler {
 	r.Post("/api/uploads/{id}/complete", l.completeUpload)
 	r.Get("/api/download", l.downloadZip)
 	r.Post("/api/download", l.downloadZip)
+	r.Get("/media/{id}/stream/master.m3u8", l.streamMasterPlaylist)
+	r.Head("/media/{id}/stream/master.m3u8", l.streamMasterPlaylist)
 	r.Get("/media/{id}/stream/index.m3u8", l.streamPlaylist)
 	r.Head("/media/{id}/stream/index.m3u8", l.streamPlaylist)
 	r.Get("/media/{id}/stream/{segment}.ts", l.streamSegment)
