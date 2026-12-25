@@ -9,6 +9,7 @@ export type TankOptions = {
 };
 export const tankDefaults: TankOptions = { mode: "prism", lower: 0, upper: 24, contrast: 0, fill: "ltavg", iterations: 16 };
 export const tankMaxBytes = 64 * 1024 * 1024;
+export const tankMaxLosslessBytes = 128 * 1024 * 1024;
 export const tankMaxPixels = 25_000_000;
 export const tankMaxIterations = 100;
 export const tankGpuPreviewEdge = 4096;
@@ -105,7 +106,7 @@ export function adjustTankContrast(pixels: Uint8ClampedArray, contrast: number) 
   }
 }
 
-function parsePreset(text: string): Partial<TankOptions> | null {
+export function parseTankPresetText(text: string): Partial<TankOptions> | null {
   const value = text.replace(/\0.*$/, "");
   if (!/^[01][0-9a-f]{2}(?:[0-9a-f]{2})?$/i.test(value)) return null;
   const threshold = parseInt(value.slice(1, 3), 16);
@@ -170,7 +171,7 @@ export function readTankPreset(buffer: ArrayBuffer): Partial<TankOptions> | null
       const length = view.getUint32(pos);
       if (length > bytes.length - pos - 12) break;
       if (text(pos + 4, pos + 8) === "tEXt" && length <= 256) {
-        const preset = parsePreset(text(pos + 8, pos + 8 + length));
+        const preset = parseTankPresetText(text(pos + 8, pos + 8 + length));
         if (preset) return preset;
       }
       pos += length + 12;
@@ -180,7 +181,7 @@ export function readTankPreset(buffer: ArrayBuffer): Partial<TankOptions> | null
       if (v.getUint16(entry, little) !== 271 || v.getUint16(entry + 2, little) !== 2) return undefined;
       const size = v.getUint32(entry + 4, little);
       const start = size <= 4 ? entry + 8 : tiff + v.getUint32(entry + 8, little);
-      if (size > 0 && size <= 256 && start + size <= end) return parsePreset(text(start, start + size)) ?? undefined;
+      if (size > 0 && size <= 256 && start + size <= end) return parseTankPresetText(text(start, start + size)) ?? undefined;
       return undefined;
     });
     if (preset) return preset;

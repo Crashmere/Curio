@@ -106,6 +106,7 @@ func (l *Library) Handler(frontend fs.FS) http.Handler {
 	r.Delete("/api/collections/{id}/groups/{group}", l.deleteGroup)
 	r.Post("/api/collections/{id}/similarity/resolve", l.resolveCollectionSimilarity)
 	r.Get("/api/assets/{id}/download", l.downloadAsset)
+	r.Get("/api/assets/{id}/lossless-png", l.losslessPNG)
 	for _, kind := range []string{"tags", "collections"} {
 		kind := kind
 		r.Get("/api/"+kind, func(w http.ResponseWriter, r *http.Request) { l.listContainers(w, r, kind) })

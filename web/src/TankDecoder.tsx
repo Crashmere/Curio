@@ -1,9 +1,9 @@
 import { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Download, RotateCw } from "lucide-react";
-import { Asset } from "./api";
+import { Asset, base } from "./api";
 import { Dialog, isTextInput } from "./components";
 import { ImageViewer } from "./ImageViewer";
-import { clampTankOptions, readExifOrientation, readTankPreset, sniffImageMime, tankDefaults, tankMaxBytes, tankMaxIterations, tankMaxPixels, TankOptions } from "./tank-decode";
+import { clampTankOptions, parseTankPresetText, readExifOrientation, readTankPreset, sniffImageMime, tankDefaults, tankMaxBytes, tankMaxIterations, tankMaxLosslessBytes, tankMaxPixels, TankOptions } from "./tank-decode";
 import { TankAnalysis } from "./tank-analysis";
 import thirdPartyNotices from "../../docs/THIRD_PARTY_NOTICES.md?raw";
 
@@ -22,9 +22,77 @@ type WebCodecsImageDecoderCtor = {
   isTypeSupported(type: string): Promise<boolean>;
 };
 
+const directTankFormat = /^(jpe?g|png|webp|avif|bmp|ico)$/;
+const serverTankFormat = /^(heic|heif|tiff?)$/;
+
+function assetFormat(asset: Asset) {
+  return (asset.format || asset.name.split(".").pop() || "").toLowerCase();
+}
+
 export function canDecodeTank(asset: Asset) {
+  const format = assetFormat(asset);
   return asset.kind === "image" && asset.mime !== "image/svg+xml" && !!asset.originalUrl && asset.width > 0 && asset.height > 0
-    && /^(jpe?g|png|webp|avif|bmp|ico)$/.test((asset.format || asset.name.split(".").pop() || "").toLowerCase());
+    && (directTankFormat.test(format) || serverTankFormat.test(format));
+}
+
+function needsServerLossless(asset: Asset) {
+  return serverTankFormat.test(assetFormat(asset));
+}
+
+export function TankRevealGlyph({ size = 18 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.85"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2.2" y="13.5" width="17.2" height="5.8" rx="2.9" />
+      <circle cx="6.2" cy="16.4" r="1" fill="currentColor" stroke="none" />
+      <circle cx="10.8" cy="16.4" r="1" fill="currentColor" stroke="none" />
+      <circle cx="15.4" cy="16.4" r="1" fill="currentColor" stroke="none" />
+      <path d="M5.8 13.5 7.2 9.1a1.7 1.7 0 0 1 1.6-1.2h4.4a1.7 1.7 0 0 1 1.6 1.2l1.2 4.4" />
+      <path d="M15.4 10.6h6.2" />
+      <path d="M18.6 2.2q0 3.1 3.1 3.1-3.1 0-3.1 3.1 0-3.1-3.1-3.1 3.1 0 3.1-3.1Z" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+async function fetchBoundedImage(url: string, maxBytes: number, fallbackMime: string, signal: AbortSignal) {
+  const response = await fetch(url, { credentials: "same-origin", signal });
+  if (!response.ok) {
+    if (response.status === 401) throw new Error("登录已失效，请重新登录");
+    let detail = "";
+    try {
+      const payload = await response.json() as { error?: string };
+      if (payload?.error) detail = payload.error;
+    } catch { /* ignore non-JSON error body */ }
+    throw new Error(detail || "原图加载失败");
+  }
+  if (!response.body) throw new Error("浏览器不支持读取原图");
+  const reader = response.body.getReader();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let size = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error(`图片超过浏览器显形的 ${Math.round(maxBytes / (1024 * 1024))} MiB 限制`);
+    }
+    chunks.push(value);
+  }
+  const mime = response.headers.get("Content-Type")?.split(";")[0]?.trim() || fallbackMime;
+  const blob = new Blob(chunks, { type: mime });
+  const buffer = await blob.arrayBuffer();
+  const headerPreset = parseTankPresetText(response.headers.get("X-Curio-Tank-Preset") || "");
+  return { blob, buffer, mime, headerPreset };
 }
 
 async function decodeOriginalPixels(blob: Blob, buffer: ArrayBuffer, fallbackMime: string) {
@@ -180,6 +248,8 @@ export function TankDecoder({ asset, close, previous, next }: { asset: Asset; cl
   const [engine, setEngine] = useState("");
   const [gpuAvailable, setGpuAvailable] = useState(true);
   const [nativePreview, setNativePreview] = useState(true);
+  const [loadingPhase, setLoadingPhase] = useState<"original" | "converting" | "analyzing">("original");
+  const [convertedLossless, setConvertedLossless] = useState(false);
   const [dimensions, setDimensions] = useState({ width: asset.width, height: asset.height });
 
   function update(patch: Partial<TankOptions>) {
@@ -292,6 +362,7 @@ export function TankDecoder({ asset, close, previous, next }: { asset: Asset; cl
   useEffect(() => {
     const abort = new AbortController();
     let originalUrl = "";
+    const serverLossless = needsServerLossless(asset);
     setReady(false);
     setError("");
     setAnalysis(undefined);
@@ -301,29 +372,43 @@ export function TankDecoder({ asset, close, previous, next }: { asset: Asset; cl
     setExporting(false);
     setCompare(false);
     setOriginal("");
+    setLoadingPhase(serverLossless ? "converting" : "original");
+    setConvertedLossless(serverLossless);
     setDimensions({ width: asset.width, height: asset.height });
     async function load() {
       try {
         if (asset.size > tankMaxBytes || asset.width * asset.height > tankMaxPixels) throw new Error("浏览器显形支持不超过 64 MiB、2500 万像素的图片；原件仍可正常下载。");
-        const response = await fetch(asset.originalUrl, { credentials: "same-origin", signal: abort.signal });
-        if (!response.ok) throw new Error(response.status === 401 ? "登录已失效，请重新登录" : "原图加载失败");
-        if (!response.body) throw new Error("浏览器不支持读取原图");
-        const reader = response.body.getReader();
-        const chunks: Uint8Array<ArrayBuffer>[] = [];
-        let size = 0;
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          size += value.byteLength;
-          if (size > tankMaxBytes) { await reader.cancel(); throw new Error("原图超过浏览器显形的 64 MiB 限制"); }
-          chunks.push(value);
+        const losslessUrl = `${base}api/assets/${asset.id}/lossless-png`;
+        let blob: Blob;
+        let metadata: Partial<TankOptions> | null = null;
+        let decoded: { width: number; height: number; pixels: Uint8ClampedArray<ArrayBuffer> };
+        if (serverLossless) {
+          const fetched = await fetchBoundedImage(losslessUrl, tankMaxLosslessBytes, "image/png", abort.signal);
+          if (abort.signal.aborted) return;
+          blob = fetched.blob;
+          metadata = fetched.headerPreset || readTankPreset(fetched.buffer);
+          decoded = await decodeOriginalPixels(fetched.blob, fetched.buffer, "image/png");
+        } else {
+          const fetched = await fetchBoundedImage(asset.originalUrl, tankMaxBytes, asset.mime, abort.signal);
+          if (abort.signal.aborted) return;
+          blob = fetched.blob;
+          metadata = readTankPreset(fetched.buffer);
+          try {
+            decoded = await decodeOriginalPixels(fetched.blob, fetched.buffer, asset.mime);
+          } catch (decodeError) {
+            if (abort.signal.aborted || (decodeError instanceof Error && decodeError.message.includes("万像素限制"))) throw decodeError;
+            // Fall back to server-side lossless PNG when the browser lacks native codec support.
+            setLoadingPhase("converting");
+            setConvertedLossless(true);
+            const fallback = await fetchBoundedImage(losslessUrl, tankMaxLosslessBytes, "image/png", abort.signal);
+            if (abort.signal.aborted) return;
+            blob = fallback.blob;
+            metadata = metadata || fallback.headerPreset || readTankPreset(fallback.buffer);
+            decoded = await decodeOriginalPixels(fallback.blob, fallback.buffer, "image/png");
+          }
         }
-        const blob = new Blob(chunks, { type: asset.mime });
-        const buffer = await blob.arrayBuffer();
         if (abort.signal.aborted) return;
-        const metadata = readTankPreset(buffer);
-        const decoded = await decodeOriginalPixels(blob, buffer, asset.mime);
-        if (abort.signal.aborted) return;
+        setLoadingPhase("analyzing");
         setDimensions({ width: decoded.width, height: decoded.height });
         originalUrl = URL.createObjectURL(blob);
         setOriginal(originalUrl);
@@ -362,14 +447,15 @@ export function TankDecoder({ asset, close, previous, next }: { asset: Asset; cl
 
   const viewingAsset = { ...asset, ...dimensions, hasAlpha: compare ? asset.hasAlpha : options.mode === "prism", previewUrl: original || asset.previewUrl };
   const statusLabel = compare
-    ? "原图"
+    ? (convertedLossless ? "原图（无损 PNG）" : "原图")
     : result
       ? `${nativePreview ? "原分辨率" : "预览"} · ${engine}`
       : error
         ? "原图"
-        : <><RotateCw size={12} className="spin" />{ready ? "正在显形" : original ? "正在分析" : "正在读取原图"}</>;
+        : <><RotateCw size={12} className="spin" />{ready ? "正在显形" : loadingPhase === "converting" ? "正在无损转 PNG" : loadingPhase === "analyzing" ? "正在分析" : "正在读取原图"}</>;
   const showIterations = options.mode === "prism" && options.fill === "ltavg" && gpuAvailable && engine !== "CPU";
   const resetTarget = analysis?.candidates[0].options ?? { ...tankDefaults };
+  const formatTag = convertedLossless ? `${assetFormat(asset).toUpperCase()} → PNG · ` : "";
 
   return <Dialog title="坦克显形" close={close} wide>
     <div className="tank-decoder">
@@ -382,7 +468,7 @@ export function TankDecoder({ asset, close, previous, next }: { asset: Asset; cl
       <div className="tank-controls">
         <div className="tank-meta">
           <strong title={asset.title || asset.name}>{asset.title || asset.name}</strong>
-          <span>{dimensions.width} × {dimensions.height}</span>
+          <span>{formatTag}{dimensions.width} × {dimensions.height}</span>
         </div>
 
         <div className="tank-modes" role="group" aria-label="显形模式">
@@ -484,7 +570,7 @@ export function TankDecoder({ asset, close, previous, next }: { asset: Asset; cl
             <span>·</span>
             <a href={`data:text/plain;charset=utf-8,${encodeURIComponent(thirdPartyNotices)}`} download="Curio-Third-Party-Notices.txt">MIT 许可</a>
             <span>·</span>
-            <span>本地处理不改原件</span>
+            <span>本地显形不改原件</span>
           </div>
         </div>
       </div>
