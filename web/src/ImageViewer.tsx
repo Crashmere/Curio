@@ -9,7 +9,7 @@ type Transform = Point & { scale: number | null };
 type SafariGestureEvent = Event & { scale: number; clientX: number; clientY: number };
 const clamp = (value: number, limit: number) => Math.max(-limit, Math.min(limit, value));
 
-export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, next, close, toggleChrome, trackpadSwipe, gesturesDisabled = false }: { asset: Asset; sourceOverride?: string; pixels?: ImageData; bitmap?: ImageBitmap; previous?: () => void; next?: () => void; close?: () => void; toggleChrome?: () => void; trackpadSwipe?: RefObject<TrackpadSwipe | null>; gesturesDisabled?: boolean }) {
+export function ImageViewer({ asset, sourceOverride, pixels, bitmap, defaultBackground = "checker", previous, next, close, toggleChrome, trackpadSwipe, gesturesDisabled = false }: { asset: Asset; sourceOverride?: string; pixels?: ImageData; bitmap?: ImageBitmap; defaultBackground?: "checker" | "light" | "dark"; previous?: () => void; next?: () => void; close?: () => void; toggleChrome?: () => void; trackpadSwipe?: RefObject<TrackpadSwipe | null>; gesturesDisabled?: boolean }) {
   const isPresent = useIsPresent();
   const presence = useRef(isPresent);
   presence.current = isPresent;
@@ -30,7 +30,7 @@ export function ImageViewer({ asset, sourceOverride, pixels, bitmap, previous, n
   const [previewPixels, setPreviewPixels] = useState({ width: 0, height: 0 });
   const [area, setArea] = useState({ width: 0, height: 0 });
   const [dragging, setDragging] = useState(false);
-  const [background, setBackground] = useState("checker");
+  const [background, setBackground] = useState<"checker" | "light" | "dark">(defaultBackground);
   const [quality, setQuality] = useState<"preview" | "loading" | "original" | "fallback">("preview");
   const [requestOriginal, setRequestOriginal] = useState(false);
   const [previewFailed, setPreviewFailed] = useState(false);

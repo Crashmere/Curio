@@ -16,7 +16,7 @@ import { ContainerCoverMenu } from "./ContainerCoverMenu";
 import { MotionPresence, useIsPresent } from "./motion";
 import { createTrackpadSwipe, isInteractiveWheelTarget, type TrackpadSwipe } from "./trackpad-swipe";
 
-type Props = { asset: Asset; scope: Scope; tags: Entity[]; collections: Entity[]; games: Game[]; close: () => void; previous?: () => void; next?: () => void; direction?: -1 | 0 | 1; changed: () => void; notify: (text: string) => void; tagDragKey: string; tagBusy: boolean; changeTag: (assetId: string, tag: Entity, remove: boolean) => void };
+type Props = { asset: Asset; scope: Scope; tags: Entity[]; collections: Entity[]; games: Game[]; close: () => void; previous?: () => void; next?: () => void; previousTank?: () => void; nextTank?: () => void; direction?: -1 | 0 | 1; changed: () => void; notify: (text: string) => void; tagDragKey: string; tagBusy: boolean; changeTag: (assetId: string, tag: Entity, remove: boolean) => void };
 const originalCopyBytes = 32 * 1024 * 1024;
 const originalCopyPixels = 40_000_000;
 
@@ -54,7 +54,7 @@ async function clipboardPNG(url: string, signal: AbortSignal): Promise<Blob> {
   });
 }
 
-export function Viewer({ asset, scope, tags, collections, games, close, previous, next, direction = 0, changed, notify, tagDragKey, tagBusy, changeTag }: Props) {
+export function Viewer({ asset, scope, tags, collections, games, close, previous, next, previousTank, nextTank, direction = 0, changed, notify, tagDragKey, tagBusy, changeTag }: Props) {
   const isPresent = useIsPresent();
   const compact = useCompactViewer();
   const [details, setDetails] = useState(!compact);
@@ -108,7 +108,7 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
   const canCopyOriginal = asset.kind === "image" && /^(jpe?g|png|webp|avif|gif|bmp|ico|apng)$/.test(format) && asset.mime !== "image/svg+xml" && !!asset.originalUrl
     && asset.size <= originalCopyBytes && asset.width > 0 && asset.height > 0 && asset.width * asset.height <= originalCopyPixels;
   useEffect(() => { setCopying(false); return () => { copyController.current?.abort(); copyController.current = null; }; }, [asset.id, isPresent]);
-  useEffect(() => { setEdit(false); setTank(false); setScreenshotEdit(false); setCoverPicker(false); setCoverInitialTime(0); setContainerCoverMenu(false); setMore(false); setDiagnostics(false); setPlaying(false); setWaiting(false); setVideoRep({ mode: null, hasSource: false }); controls.reveal(); }, [asset.id]);
+  useEffect(() => { setEdit(false); if (!canDecodeTank(asset)) setTank(false); setScreenshotEdit(false); setCoverPicker(false); setCoverInitialTime(0); setContainerCoverMenu(false); setMore(false); setDiagnostics(false); setPlaying(false); setWaiting(false); setVideoRep({ mode: null, hasSource: false }); controls.reveal(); }, [asset.id]);
   useEffect(() => { if (!gameMedia) setScreenshotEdit(false); }, [gameMedia]);
   useEffect(() => { if (compact) setDetails(false); }, [compact]);
   const keyboard = useEffectEvent((event: KeyboardEvent) => {
@@ -272,7 +272,7 @@ export function Viewer({ asset, scope, tags, collections, games, close, previous
       </aside></div>
     </div>
     <MotionPresence key={`${asset.id}:metadata`} present={edit && isPresent}>{edit && <MetadataEditor asset={asset} scope={scope} tags={tags} collections={collections} close={() => setEdit(false)} saved={() => { setEdit(false); changed(); }} notify={notify} />}</MotionPresence>
-    <MotionPresence key={`${asset.id}:tank`} present={tank && isPresent}>{tank && <TankDecoder key={asset.id} asset={asset} close={() => setTank(false)} />}</MotionPresence>
+    <MotionPresence key="tank" present={tank && isPresent}>{tank && canDecodeTank(asset) && <TankDecoder asset={asset} close={() => setTank(false)} previous={previousTank} next={nextTank} />}</MotionPresence>
     <MotionPresence key={`${asset.id}:screenshot`} present={screenshotEdit && gameMedia && isPresent}>{screenshotEdit && gameMedia && <ScreenshotEditor asset={asset} count={1} games={games} scope={scope} close={() => setScreenshotEdit(false)} save={async patch => { await api(scoped(`assets/${asset.id}`, scope), patch, "PATCH"); setScreenshotEdit(false); changed(); notify("游戏截图信息已保存"); }} />}</MotionPresence>
   </div>;
 }

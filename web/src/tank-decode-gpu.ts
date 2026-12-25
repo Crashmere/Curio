@@ -1,5 +1,5 @@
 // Prism shaders adapted from TankFactory/Mirage_Decode (MIT). See THIRD_PARTY_NOTICES.md.
-import { TankOptions } from "./tank-decode";
+import { tankMaxIterations, TankOptions } from "./tank-decode";
 
 const vertex = `#version 300 es
 out vec2 uv;
@@ -24,9 +24,11 @@ void main() {
     color = vec4(source.rgb * source.a + vec3(mode == 2 ? 1.0 : 0.0) * (1.0 - source.a), 1.0);
     return;
   }
+  const float eps = 1e-5;
   float l = dot(source.rgb, vec3(0.299, 0.587, 0.114));
-  if (l >= thresholds.x && l <= thresholds.y) {
-    color = vec4(clamp((source.rgb - thresholds.x) / (thresholds.y - thresholds.x), 0.0, 1.0), source.a);
+  if (l >= thresholds.x - eps && l <= thresholds.y + eps) {
+    float span = max(thresholds.y - thresholds.x, 1.0 / 255.0);
+    color = vec4(clamp((source.rgb - thresholds.x) / span, 0.0, 1.0), source.a);
   } else {
     mask = vec4(1.0, 0.0, 0.0, 1.0);
     color = fillMethod == 2 ? vec4(0.0) : vec4(vec3(fillMethod == 1 ? 1.0 : 0.0), 1.0);
@@ -135,7 +137,8 @@ export class TankGPU {
   }
 
   private decodeBase(options: TankOptions) {
-    const key = JSON.stringify([options.mode, options.lower, options.upper, options.fill, options.iterations]);
+    const iterations = Math.max(0, Math.min(tankMaxIterations, Math.round(options.iterations)));
+    const key = JSON.stringify([options.mode, options.lower, options.upper, options.fill, iterations]);
     if (key === this.decodedKey && this.decoded) return this.decoded;
     const gl = this.gl;
     const bind = (texture: WebGLTexture, unit: number) => {
@@ -164,7 +167,7 @@ export class TankGPU {
       gl.uniform1i(gl.getUniformLocation(this.fill, "image"), 0);
       gl.uniform1i(gl.getUniformLocation(this.fill, "holes"), 1);
       gl.uniform2f(gl.getUniformLocation(this.fill, "texel"), 1 / this.width, 1 / this.height);
-      for (let i = 0; i < options.iterations; i++) {
+      for (let i = 0; i < iterations; i++) {
         target(destination, destinationMask);
         bind(source, 0); bind(sourceMask, 1);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -184,19 +187,24 @@ export class TankGPU {
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width; this.canvas.height = height;
     }
+    const scaled = width !== this.width || height !== this.height;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, width, height);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, source);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    if (scaled) {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    }
     gl.useProgram(this.display);
     gl.uniform1i(gl.getUniformLocation(this.display, "image"), 0);
     gl.uniform1f(gl.getUniformLocation(this.display, "contrast"), options.contrast);
     gl.uniform1i(gl.getUniformLocation(this.display, "flipY"), flipY ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    if (scaled) {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    }
     if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) throw new Error("GPU display failed");
   }
 
@@ -204,7 +212,7 @@ export class TankGPU {
     const scale = Math.min(1, maxEdge / Math.max(this.width, this.height));
     // Resize only already-revealed pixels; resizing encoded originals destroys their levels.
     this.draw(options, Math.max(1, Math.round(this.width * scale)), Math.max(1, Math.round(this.height * scale)), true);
-    return this.canvas.transferToImageBitmap();
+    return { bitmap: this.canvas.transferToImageBitmap(), native: scale === 1 };
   }
 
   decode(options: TankOptions) {
